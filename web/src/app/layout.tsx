@@ -38,7 +38,10 @@ export default function RootLayout({
           }}
         />
       </head>
-      <body className={`${outfit.className} min-h-full flex flex-col font-sans bg-[#f4f7fb] dark:bg-[#0c0d10] text-[#0f172a] dark:text-[#e2e8f0] transition-colors`}>
+      <body
+        suppressHydrationWarning
+        className={`${outfit.className} min-h-full flex flex-col font-sans bg-[#f4f7fb] dark:bg-[#0c0d10] text-[#0f172a] dark:text-[#e2e8f0] transition-colors`}
+      >
         <AuthProvider>{children}</AuthProvider>
       </body>
     </html>

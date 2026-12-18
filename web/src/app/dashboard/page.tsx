@@ -17,8 +17,8 @@ import {
   HitlApprovalData,
 } from "@/components/dashboard/CopilotFeed";
 import { PactHubView } from "@/components/dashboard/PactHubView";
-import { PreferencesModal } from "@/components/dashboard/PreferencesModal";
-import { ActivityLogModal } from "@/components/dashboard/ActivityLogModal";
+import { PreferencesView } from "@/components/dashboard/PreferencesView";
+import { ActivityLogsView } from "@/components/dashboard/ActivityLogsView";
 import { SpotlightTour } from "@/components/spotlight";
 import { WorkspaceData } from "@/lib/workspace-service";
 import {
@@ -67,14 +67,12 @@ export default function DashboardPage() {
   const [isDark, setIsDark] = useState(false);
 
   // Primary workspace view ("overview" when activeAppWindow is null)
-  const [activeAppWindow, setActiveAppWindow] = useState<"gmail" | "calendar" | "tasks" | null>(null);
+  const [activeAppWindow, setActiveAppWindow] = useState<"gmail" | "calendar" | "tasks" | "activity" | "preferences" | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const commandInputRef = useRef<HTMLInputElement>(null);
 
   // Modals
   const [isTourOpen, setIsTourOpen] = useState(false);
-  const [isPreferencesOpen, setIsPreferencesOpen] = useState(false);
-  const [isAuditOpen, setIsAuditOpen] = useState(false);
   const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
 
   // Workspace & Agent states
@@ -555,8 +553,12 @@ export default function DashboardPage() {
 
             <button
               type="button"
-              onClick={() => setIsAuditOpen(true)}
-              className="p-2 rounded-xl text-[#64748b] dark:text-[#94a3b8] hover:bg-[#f1f5f9] dark:hover:bg-white/[0.06] cursor-pointer"
+              onClick={() => setActiveAppWindow("activity")}
+              className={`p-2 rounded-xl cursor-pointer transition-colors ${
+                activeAppWindow === "activity"
+                  ? "bg-[#eff6ff] dark:bg-[#1e293b] text-[#1d4ed8] dark:text-[#60a5fa]"
+                  : "text-[#64748b] dark:text-[#94a3b8] hover:bg-[#f1f5f9] dark:hover:bg-white/[0.06]"
+              }`}
               title="Activity & Audit Log"
               aria-label="Activity and Audit Log"
             >
@@ -697,8 +699,12 @@ export default function DashboardPage() {
 
             <button
               type="button"
-              onClick={() => setIsAuditOpen(true)}
-              className="w-full px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#475569] dark:text-[#94a3b8] hover:bg-[#f8fafc] dark:hover:bg-white/[0.04] flex items-center gap-3 cursor-pointer transition-colors"
+              onClick={() => setActiveAppWindow("activity")}
+              className={`w-full px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-3 cursor-pointer transition-colors ${
+                activeAppWindow === "activity"
+                  ? "bg-[#eff6ff] dark:bg-[#1e293b] text-[#1d4ed8] dark:text-[#60a5fa]"
+                  : "text-[#475569] dark:text-[#94a3b8] hover:bg-[#f8fafc] dark:hover:bg-white/[0.04]"
+              }`}
             >
               <Activity className="w-4.5 h-4.5" />
               <span>Activity &amp; Logs</span>
@@ -706,8 +712,12 @@ export default function DashboardPage() {
 
             <button
               type="button"
-              onClick={() => setIsPreferencesOpen(true)}
-              className="w-full px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#475569] dark:text-[#94a3b8] hover:bg-[#f8fafc] dark:hover:bg-white/[0.04] flex items-center gap-3 cursor-pointer transition-colors"
+              onClick={() => setActiveAppWindow("preferences")}
+              className={`w-full px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-3 cursor-pointer transition-colors ${
+                activeAppWindow === "preferences"
+                  ? "bg-[#eff6ff] dark:bg-[#1e293b] text-[#1d4ed8] dark:text-[#60a5fa]"
+                  : "text-[#475569] dark:text-[#94a3b8] hover:bg-[#f8fafc] dark:hover:bg-white/[0.04]"
+              }`}
             >
               <SlidersHorizontal className="w-4.5 h-4.5" />
               <span>Preferences</span>
@@ -793,6 +803,25 @@ export default function DashboardPage() {
               }
               onRollbackRun={handleRollbackRun}
             />
+          ) : activeAppWindow === "activity" ? (
+            <ActivityLogsView
+              getAuthHeaders={getAuthHeaders}
+              onRefreshWorkspace={refreshWorkspace}
+            />
+          ) : activeAppWindow === "preferences" ? (
+            <PreferencesView
+              userId={user?.id || "default_user"}
+              userEmail={displayEmail}
+              displayName={displayName}
+              isLiveGoogleData={isLive}
+              isConnectingGoogle={isConnectingGoogle}
+              onConnectGoogle={handleConnectGoogleServices}
+              getAuthHeaders={getAuthHeaders}
+              isDark={isDark}
+              onToggleTheme={handleToggleTheme}
+              onOpenTour={() => setIsTourOpen(true)}
+              onSignOut={() => setIsLogoutModalOpen(true)}
+            />
           ) : (
             <PactHubView
               greeting={greeting}
@@ -821,31 +850,14 @@ export default function DashboardPage() {
               }
               onRollbackRun={handleRollbackRun}
               onOpenApp={(app) => setActiveAppWindow(app)}
-              onOpenPreferences={() => setIsPreferencesOpen(true)}
-              onOpenAudit={() => setIsAuditOpen(true)}
+              onOpenPreferences={() => setActiveAppWindow("preferences")}
+              onOpenAudit={() => setActiveAppWindow("activity")}
             />
           )}
         </main>
       </div>
 
       {/* Modals */}
-      <PreferencesModal
-        isOpen={isPreferencesOpen}
-        onClose={() => setIsPreferencesOpen(false)}
-        userId={user?.id || "default_user"}
-        userEmail={displayEmail}
-        isLiveGoogleData={isLive}
-        isConnectingGoogle={isConnectingGoogle}
-        onConnectGoogle={handleConnectGoogleServices}
-        getAuthHeaders={getAuthHeaders}
-      />
-
-      <ActivityLogModal
-        isOpen={isAuditOpen}
-        onClose={() => setIsAuditOpen(false)}
-        getAuthHeaders={getAuthHeaders}
-      />
-
       <Modal
         isOpen={isLogoutModalOpen}
         onClose={() => setIsLogoutModalOpen(false)}

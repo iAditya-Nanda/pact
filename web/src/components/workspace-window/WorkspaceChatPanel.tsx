@@ -1,13 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import {
-  ArrowUp,
-  Mic,
-  MicOff,
-  Volume2,
-  VolumeX,
-} from "lucide-react";
+import { ArrowUp } from "lucide-react";
 import {
   CopilotFeed,
   ChatMessageItem,
@@ -37,11 +31,6 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
   onSendMessage,
   messages,
   isLoading = false,
-  isSpeaking = false,
-  isListening = false,
-  onToggleListening,
-  isAudioMuted = false,
-  onToggleMute,
   onApproveAction,
   onRejectAction,
   onRollbackRun,
@@ -90,26 +79,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
           <span className="text-3xs text-[#6b7280] dark:text-[#71717a] truncate">
             {appNameFormatted}
           </span>
-          {isSpeaking && (
-            <span className="text-3xs text-[#2563eb] dark:text-[#60a5fa] animate-pulse">
-              Speaking
-            </span>
-          )}
         </div>
-
-        {onToggleMute && (
-          <button
-            type="button"
-            onClick={onToggleMute}
-            className={`p-1.5 rounded-md text-[#6b7280] hover:text-[#111827] dark:hover:text-white transition-colors cursor-pointer ${
-              isAudioMuted ? "text-rose-500" : ""
-            }`}
-            aria-label={isAudioMuted ? "Unmute voice response" : "Mute voice response"}
-            title={isAudioMuted ? "Unmute voice response" : "Mute voice response"}
-          >
-            {isAudioMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-          </button>
-        )}
       </div>
 
       {/* Messages Scroll Area */}
@@ -136,24 +106,9 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
             aria-label="Write an instruction"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={isListening ? "Listening..." : `Ask about ${appNameFormatted}...`}
+            placeholder={`Ask about ${appNameFormatted}...`}
             className="flex-1 bg-transparent text-xs text-[#111827] dark:text-[#f3f4f6] placeholder:text-[#71717a] focus:outline-none"
           />
-
-          {onToggleListening && (
-            <button
-              type="button"
-              onClick={onToggleListening}
-              aria-label={isListening ? "Stop voice input" : "Start voice input"}
-              className={`p-1.5 rounded-md transition-colors cursor-pointer ${
-                isListening
-                  ? "bg-rose-500 text-white"
-                  : "text-[#71717a] hover:text-[#111827] dark:hover:text-white"
-              }`}
-            >
-              {isListening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-            </button>
-          )}
 
           <button
             type="submit"

@@ -35,7 +35,7 @@ export const TOUR_STEPS: TourStep[] = [
     title: "Workspace Views",
     summary: "Jump straight into Gmail, Calendar, Tasks, or Activity Logs.",
     details:
-      "Counts update as your Google account syncs, and voice input stays ready at the bottom of the sidebar.",
+      "Counts update as your Google account syncs across mail, calendar, and tasks.",
     preferredPlacement: "right",
   },
   {

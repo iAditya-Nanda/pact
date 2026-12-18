@@ -30,6 +30,8 @@ export interface WorkspaceTask {
   id: string;
   title: string;
   description?: string;
+  category?: string;
+  assignee?: string;
   dueDate: string;
   priority: "urgent" | "high" | "medium" | "low";
   status: "pending" | "in_progress" | "completed";

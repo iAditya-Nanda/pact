@@ -24,13 +24,6 @@ import { ActivityLogModal } from "@/components/dashboard/ActivityLogModal";
 import { SpotlightTour } from "@/components/spotlight";
 import { WorkspaceData } from "@/lib/workspace-service";
 import {
-  speakText,
-  startListening,
-  stopListening,
-  isVoiceMuted,
-  setVoiceMuted,
-} from "@/lib/voice-service";
-import {
   Activity,
   ArrowUp,
   Bell,
@@ -42,17 +35,13 @@ import {
   Inbox,
   LayoutGrid,
   LogOut,
-  Mic,
-  MicOff,
-  Moon,
   Plus,
   RefreshCw,
   Search,
   SlidersHorizontal,
   Sun,
   Trash2,
-  Volume2,
-  VolumeX,
+  Moon,
 } from "lucide-react";
 
 const emptySubscribe = () => () => {};
@@ -114,11 +103,6 @@ export default function DashboardPage() {
   const [chatInput, setChatInput] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
 
-  // Voice state
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const [isListening, setIsListening] = useState(false);
-  const [isAudioMuted, setIsAudioMuted] = useState(false);
-
   useEffect(() => {
     if (mounted && !isLoading && !user) {
       router.push("/login");
@@ -127,7 +111,6 @@ export default function DashboardPage() {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      setIsAudioMuted(isVoiceMuted());
       if (typeof window !== "undefined") {
         const stored = localStorage.getItem("pact_auth_user");
         if (stored) {
@@ -318,7 +301,6 @@ export default function DashboardPage() {
         ]);
 
         if (data.workspace) setWorkspace(data.workspace);
-        speakText(replyText, () => setIsSpeaking(true), () => setIsSpeaking(false));
       } else {
         setChatMessages((prev) => [
           ...prev,
@@ -390,7 +372,6 @@ export default function DashboardPage() {
             hitlApproval: data.hitlApproval || null,
           },
         ]);
-        speakText(text, () => setIsSpeaking(true), () => setIsSpeaking(false));
         await refreshWorkspace();
         return;
       }
@@ -437,34 +418,6 @@ export default function DashboardPage() {
         { sender: "ai", text: "Rollback request failed." },
       ]);
     }
-  };
-
-  const handleToggleMute = () => {
-    const next = !isAudioMuted;
-    setIsAudioMuted(next);
-    setVoiceMuted(next);
-  };
-
-  const handleToggleVoiceInput = () => {
-    if (isListening) {
-      stopListening();
-      setIsListening(false);
-      return;
-    }
-    const started = startListening({
-      onStart: () => setIsListening(true),
-      onResult: (transcript, isFinal) => {
-        setChatInput(transcript);
-        if (isFinal) {
-          stopListening();
-          setIsListening(false);
-          executeChatCommand(transcript);
-        }
-      },
-      onError: () => setIsListening(false),
-      onEnd: () => setIsListening(false),
-    });
-    if (!started) setIsListening(false);
   };
 
   const handleSendChat = async (e: React.FormEvent) => {
@@ -776,47 +729,6 @@ export default function DashboardPage() {
               <span>Preferences</span>
             </button>
           </nav>
-
-          {/* Bottom Voice Input Control (Real Speech Recognition + Mute) */}
-          <div className="pt-4 border-t border-[#f1f5f9] dark:border-white/[0.08] flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={handleToggleVoiceInput}
-              className={`flex-1 px-3 py-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
-                isListening
-                  ? "border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-400"
-                  : "border-[#e2e8f0] dark:border-white/[0.08] bg-[#f8fafc] dark:bg-[#161920] hover:bg-[#f1f5f9] dark:hover:bg-white/[0.05] text-[#334155] dark:text-[#cbd5e1]"
-              }`}
-            >
-              {isListening ? (
-                <MicOff className="w-4 h-4 shrink-0" />
-              ) : (
-                <Mic className="w-4 h-4 text-[#2563eb] dark:text-[#60a5fa] shrink-0" />
-              )}
-              <div className="min-w-0 leading-tight">
-                <div className="text-xs font-semibold truncate">
-                  {isListening ? "Listening..." : isSpeaking ? "Speaking..." : "Voice Mode: Ready"}
-                </div>
-                <div className="text-[11px] text-[#64748b] dark:text-[#94a3b8] truncate">
-                  {isListening ? "Click to stop" : "Click to speak"}
-                </div>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              title={isAudioMuted ? "Unmute speech" : "Mute speech"}
-              aria-label={isAudioMuted ? "Unmute speech" : "Mute speech"}
-              className={`p-2.5 rounded-xl border cursor-pointer transition-colors ${
-                isAudioMuted
-                  ? "border-rose-500/30 bg-rose-500/10 text-rose-600"
-                  : "border-[#e2e8f0] dark:border-white/[0.08] bg-[#f8fafc] dark:bg-[#161920] text-[#64748b] hover:text-[#0f172a] dark:hover:text-white"
-              }`}
-            >
-              {isAudioMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-            </button>
-          </div>
         </aside>
 
         {/* Main Workspace Canvas */}
@@ -884,9 +796,18 @@ export default function DashboardPage() {
               onRefresh={refreshWorkspace}
               isRefreshing={isCheckingWorkspace}
               onAddTask={(task) => {
-                setActiveAppWindow(null);
                 executeChatCommand(`Create a task: "${task.title}"`);
               }}
+              onRunCommand={executeChatCommand}
+              chatMessages={chatMessages}
+              chatLoading={chatLoading}
+              onApproveAction={(approval, idx) =>
+                handleDecisionHitlAction(approval, idx, "APPROVED")
+              }
+              onRejectAction={(approval, idx) =>
+                handleDecisionHitlAction(approval, idx, "REJECTED")
+              }
+              onRollbackRun={handleRollbackRun}
             />
           ) : (
             /* PACT Hub: Full-width scaled workspace matching reference layout */
@@ -974,26 +895,9 @@ export default function DashboardPage() {
                     aria-label="Command input"
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
-                    placeholder={
-                      isListening
-                        ? "Listening... speak your command now"
-                        : "Summarize unread emails, check schedule conflicts, draft a reply, or create a task..."
-                    }
+                    placeholder="Summarize unread emails, check schedule conflicts, draft a reply, or create a task..."
                     className="flex-1 bg-transparent text-sm text-[#0f172a] dark:text-[#f8fafc] placeholder:text-[#94a3b8] focus:outline-none"
                   />
-
-                  <button
-                    type="button"
-                    onClick={handleToggleVoiceInput}
-                    aria-label={isListening ? "Stop voice input" : "Start voice input"}
-                    className={`p-2 rounded-lg cursor-pointer transition-colors ${
-                      isListening
-                        ? "bg-rose-500 text-white"
-                        : "text-[#64748b] hover:text-[#0f172a] dark:hover:text-white"
-                    }`}
-                  >
-                    {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                  </button>
 
                   <button
                     type="submit"

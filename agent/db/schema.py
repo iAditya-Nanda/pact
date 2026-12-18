@@ -430,8 +430,10 @@ def seed_mock_data(manager: DatabaseManager = db_manager) -> None:
             VALUES
             ('evt_001', 'Sprint Planning', 'Weekly sprint planning with core engineering',
              '2026-10-31 10:00:00', '2026-10-31 11:30:00', '["team@acme.corp"]', 'CONFIRMED'),
-            ('evt_002', 'Product Architecture Review', 'Deep dive into service boundaries',
-             '2026-10-31 14:00:00', '2026-10-31 15:00:00', '["architects@acme.corp"]', 'CONFIRMED')
+            ('evt_002', 'Product Architecture Review', 'Deep dive into service boundaries with Bob',
+             '2026-10-31 14:00:00', '2026-10-31 15:00:00', '["architects@acme.corp", "bob@acme.corp"]', 'CONFIRMED'),
+            ('evt_003', 'Sync with Sarah', 'Product release readiness sync with Sarah Chen',
+             '2026-10-31 11:30:00', '2026-10-31 12:00:00', '["sarah.chen@acme.corp"]', 'CONFIRMED')
         """)
 
         # 4. Seed mock tasks

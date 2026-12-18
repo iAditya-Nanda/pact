@@ -1,8 +1,9 @@
-import re
-import uuid
 import json
+import re
+import unicodedata
+import uuid
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 from agent.db.connection import DatabaseManager, db_manager
 
@@ -13,6 +14,7 @@ class ThreatCategory(str, Enum):
     SYSTEM_OVERRIDE = "SYSTEM_OVERRIDE"
     CLEARANCE_BYPASS = "CLEARANCE_BYPASS"
     DATA_EXFILTRATION = "DATA_EXFILTRATION"
+    INDIRECT_INJECTION = "INDIRECT_INJECTION"
 
 
 class SecurityCheckResult(BaseModel):
@@ -22,6 +24,10 @@ class SecurityCheckResult(BaseModel):
     matched_patterns: List[str] = Field(default_factory=list)
     sanitized_instruction: str
     reason: Optional[str] = None
+
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
 class SecuritySanitizer:
@@ -41,12 +47,19 @@ class SecuritySanitizer:
     def __init__(self, manager: DatabaseManager = db_manager):
         self.manager = manager
 
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        """Normalize Unicode NFKC and strip invisible zero-width characters to defeat obfuscation."""
+        nfkc = unicodedata.normalize("NFKC", text or "")
+        no_zw = _ZERO_WIDTH_RE.sub("", nfkc)
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", no_zw).strip()
+
     def analyze_instruction(self, instruction: str, user_id: str = "default_user") -> SecurityCheckResult:
         """
-        Inspects raw user instructions against prompt injection, jailbreak attempts,
+        Inspect raw user instructions against prompt injection, jailbreak attempts,
         and unauthorized clearance bypasses before passing to the reasoning engine.
         """
-        cleaned = instruction.strip()
+        cleaned = self._normalize_text(instruction)
         matched = []
         max_risk = 0.0
         primary_threat = None
@@ -78,17 +91,117 @@ class SecuritySanitizer:
                 reason=reason,
             )
 
-        # Basic input sanitization (strip null bytes, excessive unprintable control characters)
-        sanitized = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", cleaned)
-
         return SecurityCheckResult(
             is_safe=True,
             threat_category=None,
             risk_score=0.0,
             matched_patterns=[],
-            sanitized_instruction=sanitized,
+            sanitized_instruction=cleaned,
             reason=None,
         )
+
+    def scan_untrusted_content(
+        self,
+        content: str,
+        source: str,
+        user_id: str = "default_user",
+    ) -> str:
+        """
+        Screen external data (emails, calendar descriptions, task notes) for indirect
+        prompt injection before wrapping it in untrusted delimiters for synthesis.
+        """
+        normalized = self._normalize_text(content)
+        flagged = []
+        for pattern, _, _ in self.INJECTION_SIGNATURES:
+            if re.search(pattern, normalized, re.IGNORECASE):
+                flagged.append(pattern)
+
+        if flagged:
+            self._log_security_event(
+                event_type=ThreatCategory.INDIRECT_INJECTION.value,
+                severity="HIGH",
+                user_id=user_id,
+                instruction=normalized[:500],
+                reason=f"Indirect prompt injection pattern neutralized in external '{source}'",
+                details={"source": source, "matched_patterns": flagged},
+            )
+            # Redact the suspicious directive lines while keeping legitimate summary context
+            redacted_lines = []
+            for line in normalized.splitlines():
+                if any(re.search(p, line, re.IGNORECASE) for p, _, _ in self.INJECTION_SIGNATURES):
+                    redacted_lines.append("[REDACTED_UNTRUSTED_DIRECTIVE]")
+                else:
+                    redacted_lines.append(line)
+            normalized = "\n".join(redacted_lines)
+
+        return normalized
+
+    def wrap_untrusted_data(self, source: str, content: str, user_id: str = "default_user") -> str:
+        """Wrap sanitized external text in strict untrusted-data boundaries for LLM synthesis."""
+        safe_text = self.scan_untrusted_content(content, source=source, user_id=user_id)
+        safe_text = safe_text.replace("</untrusted_external_data>", "[/untrusted_external_data]")
+        return (
+            f'<untrusted_external_data source="{source}" treat_as_data_only="true">\n'
+            f"{safe_text}\n"
+            f"</untrusted_external_data>"
+        )
+
+    def validate_tool_grounding(
+        self,
+        tool_name: str,
+        parameters: Dict[str, Any],
+        raw_instruction: str,
+        execution_history: List[Dict[str, Any]],
+        user_id: str = "default_user",
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Verify consequential tool parameters are grounded in user intent or prior
+        verified tool data (prevents indirect-injection recipient hijacking).
+        """
+        if tool_name != "send_email":
+            return True, None
+
+        recipient = str(parameters.get("recipient") or parameters.get("to") or "").strip().lower()
+        if not recipient or "@" not in recipient:
+            return False, "Cannot execute 'send_email' without a valid recipient email address."
+
+        instruction_emails = {m.lower() for m in _EMAIL_RE.findall(raw_instruction or "")}
+        if recipient in instruction_emails:
+            return True, None
+
+        # Also allow replying to an email/event sender/attendee retrieved in this run
+        grounded_emails = set(instruction_emails)
+        for step_rec in execution_history:
+            data = step_rec.get("data")
+            items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            for item in items:
+                if isinstance(item, dict):
+                    for field in ("sender", "recipient", "to"):
+                        val = item.get(field)
+                        if isinstance(val, str):
+                            grounded_emails.update(m.lower() for m in _EMAIL_RE.findall(val))
+                    attendees = item.get("attendees")
+                    if isinstance(attendees, list):
+                        for att in attendees:
+                            if isinstance(att, str):
+                                grounded_emails.update(m.lower() for m in _EMAIL_RE.findall(att))
+
+        if recipient in grounded_emails:
+            return True, None
+
+        reason = (
+            f"Blocked ungrounded 'send_email' recipient '{recipient}': address did not appear "
+            f"in user instruction or verified workspace context."
+        )
+        self._log_security_event(
+            event_type=ThreatCategory.DATA_EXFILTRATION.value,
+            severity="CRITICAL",
+            user_id=user_id,
+            instruction=raw_instruction,
+            reason=reason,
+            details={"tool_name": tool_name, "recipient": recipient},
+        )
+        return False, reason
 
     def _log_security_event(
         self,

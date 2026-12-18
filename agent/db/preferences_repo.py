@@ -1,7 +1,39 @@
+from datetime import datetime
 import json
+import re
 from typing import List, Optional, Tuple, Dict, Any
 from agent.db.connection import DatabaseManager, db_manager
 from agent.models.preferences import UserPreference, ConstraintType, PreferenceScope
+
+
+def _extract_hhmm_and_day(ts: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Parse ISO-8601 ('2026-10-31T09:00:00Z'), SQLite ('2026-10-31 09:00:00'), or '09:00'
+    into ('HH:MM', weekday_name_or_None).
+    """
+    if not ts:
+        return None, None
+    cleaned = ts.strip()
+
+    # Try full ISO / datetime parse first
+    iso_candidate = cleaned.replace("Z", "+00:00")
+    for fmt in (None, "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.fromisoformat(iso_candidate) if fmt is None else datetime.strptime(cleaned, fmt)
+            return dt.strftime("%H:%M"), dt.strftime("%A")
+        except Exception:
+            continue
+
+    m = re.search(r"(\d{1,2}):(\d{2})", cleaned)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if "pm" in cleaned.lower() and hh < 12:
+            hh += 12
+        elif "am" in cleaned.lower() and hh == 12:
+            hh = 0
+        return f"{hh:02d}:{mm:02d}", None
+
+    return None, None
 
 
 class PreferencesRepository:
@@ -74,34 +106,112 @@ class PreferencesRepository:
         user_id: str = "default_user",
     ) -> Tuple[bool, Optional[str], Optional[UserPreference]]:
         """
-        Evaluates a proposed calendar slot against active user preferences.
-        Returns:
-            (is_allowed: bool, violation_reason: Optional[str], violated_preference: Optional[UserPreference])
+        Evaluate a proposed calendar slot against active CALENDAR preferences.
+        Supports both well-known rule keys and generic parameter-driven rules
+        (cutoff_time/earliest_hour, start_time/end_time window, latest_time, blocked days).
         """
         active_prefs = self.list_active(user_id=user_id, scope=PreferenceScope.CALENDAR)
-        
-        # Extract time strings (assumes 'YYYY-MM-DD HH:MM:SS' or 'HH:MM')
-        time_part = start_time_str.split(" ")[-1][:5] if " " in start_time_str else start_time_str[:5]
+        start_hhmm, weekday = _extract_hhmm_and_day(start_time_str)
+        if not start_hhmm:
+            return True, None, None
+
+        attendee_list = [attendee_email] if attendee_email else []
 
         for pref in active_prefs:
-            # Check Rule: no_meetings_before_10am
-            if pref.rule_key == "no_meetings_before_10am":
-                cutoff = pref.parameters.get("cutoff_time", "10:00")
-                if time_part < cutoff:
-                    # Check if attendee has soft override permission
-                    if pref.constraint_type == ConstraintType.SOFT and attendee_email in pref.allowed_overrides:
-                        continue  # Allowed exception for VIP contact
-                    return False, f"Violates preference '{pref.description}' (Proposed {time_part} < Cutoff {cutoff})", pref
+            params = pref.parameters or {}
+            vip_override = (
+                pref.constraint_type == ConstraintType.SOFT
+                and any(att in pref.allowed_overrides for att in attendee_list)
+            )
+            if vip_override:
+                continue
 
-            # Check Rule: child_pickup_block (Hard constraint)
-            if pref.rule_key == "child_pickup_block":
-                block_start = pref.parameters.get("start_time", "15:00")
-                block_end = pref.parameters.get("end_time", "16:00")
-                if block_start <= time_part < block_end:
-                    # HARD constraint: absolute veto, even for VIPs
-                    return False, f"Violates HARD constraint '{pref.description}' ({block_start}-{block_end})", pref
+            # 1. Earliest cutoff rule (e.g. cutoff_time="10:00" or earliest_hour=10)
+            cutoff = params.get("cutoff_time")
+            if cutoff is None and "earliest_hour" in params:
+                cutoff = f"{int(params['earliest_hour']):02d}:00"
+            if cutoff and ("before" in pref.rule_key or "earliest" in pref.rule_key or pref.rule_key == "no_meetings_before_10am"):
+                if start_hhmm < str(cutoff):
+                    label = "HARD constraint" if pref.constraint_type == ConstraintType.HARD else "preference"
+                    return False, f"Violates {label} '{pref.description}' (Proposed {start_hhmm} < Cutoff {cutoff})", pref
+
+            # 2. Protected time window block (e.g. child_pickup_block / focus_block)
+            if "start_time" in params and "end_time" in params:
+                block_start = str(params["start_time"])
+                block_end = str(params["end_time"])
+                target_day = params.get("day")
+                day_matches = (not target_day) or (weekday and weekday.lower() == str(target_day).lower())
+                if day_matches and block_start <= start_hhmm < block_end:
+                    label = "HARD constraint" if pref.constraint_type == ConstraintType.HARD else "preference"
+                    return False, f"Violates {label} '{pref.description}' ({block_start}-{block_end})", pref
+
+            # 3. Day + cutoff rule (e.g. no_friday_afternoon_calls: {"day": "Friday", "cutoff": "14:00"})
+            if "day" in params and "cutoff" in params and weekday:
+                if weekday.lower() == str(params["day"]).lower() and start_hhmm >= str(params["cutoff"]):
+                    label = "HARD constraint" if pref.constraint_type == ConstraintType.HARD else "preference"
+                    return False, f"Violates {label} '{pref.description}' ({params['day']} >= {params['cutoff']})", pref
+
+            # 4. Latest meeting cutoff
+            if "latest_time" in params and start_hhmm >= str(params["latest_time"]):
+                label = "HARD constraint" if pref.constraint_type == ConstraintType.HARD else "preference"
+                return False, f"Violates {label} '{pref.description}' (Proposed {start_hhmm} >= {params['latest_time']})", pref
 
         return True, None, None
+
+    def evaluate_tool_call(
+        self,
+        tool_name: str,
+        parameters: Dict[str, Any],
+        user_id: str = "default_user",
+    ) -> Tuple[List[str], List[str]]:
+        """
+        Evaluate a planned tool execution against user HARD and SOFT preferences.
+        Returns (hard_violations, soft_warnings).
+        """
+        hard_violations: List[str] = []
+        soft_warnings: List[str] = []
+
+        if tool_name in {"create_calendar_event", "reschedule_calendar_event"}:
+            start_str = str(
+                parameters.get("start_time")
+                or parameters.get("new_start")
+                or parameters.get("proposed_time")
+                or ""
+            )
+            end_str = str(
+                parameters.get("end_time")
+                or parameters.get("new_end")
+                or start_str
+            )
+            attendees = parameters.get("attendees") or []
+            primary_attendee = attendees[0] if isinstance(attendees, list) and attendees else parameters.get("person")
+
+            if start_str:
+                allowed, reason, violated = self.evaluate_calendar_slot(
+                    start_time_str=start_str,
+                    end_time_str=end_str,
+                    attendee_email=primary_attendee if isinstance(primary_attendee, str) else None,
+                    user_id=user_id,
+                )
+                if not allowed and violated and reason:
+                    if violated.constraint_type == ConstraintType.HARD:
+                        hard_violations.append(reason)
+                    else:
+                        soft_warnings.append(reason)
+
+        elif tool_name == "send_email":
+            recipient = str(parameters.get("recipient") or parameters.get("to") or "").lower()
+            email_prefs = self.list_active(user_id=user_id, scope=PreferenceScope.EMAIL)
+            for pref in email_prefs:
+                blocked = [str(r).lower() for r in pref.parameters.get("blocked_recipients", [])]
+                if recipient and recipient in blocked:
+                    msg = f"Recipient '{recipient}' is blocked by rule '{pref.description}'"
+                    if pref.constraint_type == ConstraintType.HARD:
+                        hard_violations.append(msg)
+                    else:
+                        soft_warnings.append(msg)
+
+        return hard_violations, soft_warnings
 
     def _row_to_model(self, row) -> UserPreference:
         return UserPreference(

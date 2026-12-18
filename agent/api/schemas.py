@@ -2,13 +2,16 @@ from typing import Dict, Any, List, Optional
 from pydantic import BaseModel, Field
 from agent.models.approval import ApprovalStatus
 from agent.models.preferences import ConstraintType, PreferenceScope
-from agent.models.alerts import ProactiveAlertType, AlertSeverity
 
 
 class ChatRequest(BaseModel):
     instruction: str = Field(..., description="User prompt or instruction for the agent")
     user_id: str = Field(default="default_user", description="Identifier of the user")
     run_id: Optional[str] = Field(default=None, description="Optional existing or client-specified run ID")
+    client_request_id: Optional[str] = Field(
+        default=None,
+        description="Optional client-generated request ID for cross-request idempotent deduplication",
+    )
 
 
 class ChatResponse(BaseModel):

@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 import hashlib
 import json
 from pydantic import BaseModel, Field
@@ -24,6 +24,12 @@ class ApprovalRequest(BaseModel):
     risk_tier: RiskTier = Field(default=RiskTier.TIER_1_CONSEQUENTIAL)
     status: ApprovalStatus = Field(default=ApprovalStatus.PENDING)
     created_at: str = Field(..., description="ISO 8601 creation timestamp")
+    is_reversible: bool = Field(
+        default=True, description="Whether this consequential action can be rolled back via compensating action"
+    )
+    policy_warnings: List[str] = Field(
+        default_factory=list, description="Soft preference or risk warnings surfaced for human clearance"
+    )
     compensating_summary: Optional[str] = Field(
         default=None, description="Explanation of how this action can be undone if reverted"
     )

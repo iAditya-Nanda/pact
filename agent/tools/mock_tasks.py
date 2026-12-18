@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import uuid
 from typing import List, Dict, Any, Optional
 from agent.db.connection import DatabaseManager, db_manager
@@ -39,7 +40,8 @@ class MockTaskAdapter(ITaskService):
     ) -> TaskItem:
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         t_title = title or kwargs.get("name") or kwargs.get("task_name") or "Follow-up Action"
-        d_due = due_date or kwargs.get("due") or "2026-10-31 17:00:00"
+        default_due = (datetime.now(timezone.utc) + timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+        d_due = due_date or kwargs.get("due") or default_due
         with self.manager.get_connection() as conn:
             conn.execute(
                 """
@@ -59,20 +61,33 @@ class MockTaskAdapter(ITaskService):
             status="PENDING",
         )
 
+    def _resolve_task(self, conn, task_id: Optional[str], kwargs: Dict[str, Any]):
+        tid = task_id or kwargs.get("id")
+        if tid:
+            row = conn.execute("SELECT * FROM mock_tasks WHERE task_id = ? LIMIT 1", (tid,)).fetchone()
+            if row:
+                return row
+        term = str(tid or kwargs.get("title") or kwargs.get("query") or "").strip()
+        if term:
+            rows = conn.execute(
+                "SELECT * FROM mock_tasks WHERE title LIKE ? OR description LIKE ? LIMIT 2",
+                (f"%{term}%", f"%{term}%"),
+            ).fetchall()
+            if len(rows) == 1:
+                return rows[0]
+            if len(rows) > 1:
+                raise ValueError(f"Ambiguous task matching '{term}'.")
+        raise ValueError(f"Task '{term or 'unspecified'}' not found.")
+
     def complete_task(
         self,
         task_id: Optional[str] = None,
         idempotency_key: str = "",
         **kwargs,
     ) -> Dict[str, Any]:
-        tid = task_id or kwargs.get("id") or kwargs.get("title") or "task_001"
         with self.manager.get_connection() as conn:
-            existing = conn.execute(
-                "SELECT * FROM mock_tasks WHERE task_id = ? OR title LIKE ? LIMIT 1",
-                (tid, f"%{tid}%"),
-            ).fetchone()
-            if existing:
-                tid = existing["task_id"]
+            existing = self._resolve_task(conn, task_id, kwargs)
+            tid = existing["task_id"]
             conn.execute(
                 "UPDATE mock_tasks SET status = 'COMPLETED' WHERE task_id = ?",
                 (tid,),
@@ -80,10 +95,9 @@ class MockTaskAdapter(ITaskService):
         sync_sqlite_to_workspace_json(self.manager)
         return {
             "task_id": tid,
-            "title": existing["title"] if existing else tid,
+            "title": existing["title"],
             "status": "COMPLETED",
             "completed": True,
-            # Compensating action to uncomplete / reopen task
             "compensating_action": {
                 "tool_name": "reopen_task",
                 "parameters": {"task_id": tid},
@@ -96,14 +110,9 @@ class MockTaskAdapter(ITaskService):
         idempotency_key: str = "",
         **kwargs,
     ) -> Dict[str, Any]:
-        tid = task_id or kwargs.get("id") or kwargs.get("title") or "task_001"
         with self.manager.get_connection() as conn:
-            existing = conn.execute(
-                "SELECT * FROM mock_tasks WHERE task_id = ? OR title LIKE ? LIMIT 1",
-                (tid, f"%{tid}%"),
-            ).fetchone()
-            if existing:
-                tid = existing["task_id"]
+            existing = self._resolve_task(conn, task_id, kwargs)
+            tid = existing["task_id"]
             conn.execute(
                 "UPDATE mock_tasks SET status = 'PENDING' WHERE task_id = ?",
                 (tid,),

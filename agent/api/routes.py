@@ -39,6 +39,7 @@ from agent.telemetry.models import TraceTree, SystemMetrics
 from agent.telemetry.tracer import Tracer
 from agent.telemetry.metrics import MetricsCollector
 from agent.security.sanitizer import SecuritySanitizer
+from agent.engine.router import llm_router
 
 router = APIRouter(prefix="/api", tags=["Agentic Workflow Gateway"])
 
@@ -49,14 +50,14 @@ def health_check(
     manager: DatabaseManager = Depends(get_db_manager),
 ):
     """
-    Health and readiness probe inspecting database connection, local LLM runtime, and active tools.
+    Health and readiness probe inspecting database connection, two-tier LLM runtime, and active tools.
     """
-    db_status = f"connected ({manager.engine_name})" if (manager.is_postgres or manager.db_path.exists()) else "uninitialized"
+    db_status = "connected" if (manager.is_postgres or manager.db_path.exists()) else "uninitialized"
     active_tools = list(orch.registry._tools.keys())
     return HealthResponse(
         status="healthy",
         database=db_status,
-        llm_engine="llama.cpp (qwen2.5:3b)",
+        llm_engine=llm_router.health_summary(),
         active_tools=active_tools,
     )
 
@@ -71,7 +72,12 @@ def execute_chat(
     or suspends at Human-in-the-Loop policy gate.
     """
     try:
-        result = orch.run(req.instruction, user_id=req.user_id, run_id=req.run_id)
+        result = orch.run(
+            req.instruction,
+            user_id=req.user_id,
+            run_id=req.run_id,
+            client_request_id=req.client_request_id,
+        )
         return ChatResponse(
             run_id=result.get("run_id", ""),
             status=result.get("status", "UNKNOWN"),
@@ -97,7 +103,12 @@ def stream_chat(
     Real-time Server-Sent Events (SSE) streaming endpoint.
     Streams each discrete graph node transition (intent extraction, DAG plan, tool execution, approval cards).
     """
-    sync_gen = orch.stream_run(req.instruction, user_id=req.user_id, run_id=req.run_id)
+    sync_gen = orch.stream_run(
+        req.instruction,
+        user_id=req.user_id,
+        run_id=req.run_id,
+        client_request_id=req.client_request_id,
+    )
     return EventSourceResponse(sync_gen_to_async(sync_gen))
 
 

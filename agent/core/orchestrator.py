@@ -1,13 +1,16 @@
+import hashlib
 import sqlite3
 import uuid
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
+
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
-from agent.core.workflow import WorkflowEngine
+
 from agent.core.state import AgentState
+from agent.core.workflow import WorkflowEngine
 from agent.db.connection import db_manager
 from agent.models.approval import ApprovalStatus
-from agent.tools.registry import ToolRegistry, tool_registry
+from agent.tools.registry import ToolRegistry
 
 
 class AgentOrchestrator:
@@ -15,19 +18,43 @@ class AgentOrchestrator:
         self.manager = manager
         self.registry = registry or ToolRegistry(manager=manager)
         self.engine = WorkflowEngine(manager=manager, registry=self.registry)
-        # Durable SQLite checkpointer pointing to the database directory
         self.conn = sqlite3.connect(str(manager.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.checkpointer = SqliteSaver(self.conn)
         self.checkpointer.setup()
         self.app = self.engine.graph.compile(checkpointer=self.checkpointer)
 
-    def run(self, instruction: str, user_id: str = "default_user", run_id: Optional[str] = None) -> AgentState:
+    @staticmethod
+    def _resolve_run_id(
+        user_id: str,
+        run_id: Optional[str],
+        client_request_id: Optional[str],
+    ) -> str:
+        if run_id:
+            return run_id
+        if client_request_id:
+            digest = hashlib.sha256(f"{user_id}:{client_request_id}".encode("utf-8")).hexdigest()[:12]
+            return f"run_req_{digest}"
+        return f"run_{uuid.uuid4().hex[:10]}"
+
+    def run(
+        self,
+        instruction: str,
+        user_id: str = "default_user",
+        run_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+    ) -> AgentState:
         """
-        Initiates a workflow run. Halts and returns state if Human-in-the-Loop clearance is needed.
+        Initiate a workflow run (or return existing state if client_request_id was already processed).
+        Halts and returns state if Human-in-the-Loop clearance is needed.
         """
-        active_run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
+        active_run_id = self._resolve_run_id(user_id, run_id, client_request_id)
         config = {"configurable": {"thread_id": active_run_id}}
+
+        if client_request_id:
+            existing = self.app.get_state(config)
+            if existing and existing.values:
+                return self._normalize_result(dict(existing.values), active_run_id)
 
         initial_state: AgentState = {
             "run_id": active_run_id,
@@ -38,7 +65,6 @@ class AgentOrchestrator:
             "status": "INITIALIZED",
         }
 
-        # Execute through the graph until terminal state or suspension
         result = self.app.invoke(initial_state, config=config)
         return self._normalize_result(result, active_run_id)
 
@@ -49,7 +75,7 @@ class AgentOrchestrator:
         payload_hash: Optional[str] = None,
     ) -> AgentState:
         """
-        Resumes a paused workflow at SUSPENDED_APPROVAL using LangGraph Command(resume=...).
+        Resume a paused workflow at SUSPENDED_APPROVAL using LangGraph Command(resume=...).
         Validates cryptographic payload hash before authorizing execution.
         """
         config = {"configurable": {"thread_id": run_id}}
@@ -57,7 +83,6 @@ class AgentOrchestrator:
         if not current_state or not current_state.values:
             raise ValueError(f"No checkpoint found for run_id '{run_id}'")
 
-        # Extract interrupt metadata
         pending = None
         for task in current_state.tasks:
             if hasattr(task, "interrupts") and task.interrupts:
@@ -72,56 +97,67 @@ class AgentOrchestrator:
         if not pending:
             raise ValueError(f"Run '{run_id}' is not currently awaiting approval.")
 
-        # Cryptographic Integrity Check
         if pending and payload_hash and pending.get("payload_hash") != payload_hash:
             raise PermissionError("Approval payload hash mismatch: The payload was altered after suspension!")
 
-        # Resume the paused interrupt node via Command(resume=...)
         resume_command = Command(resume={"decision": decision.value, "payload_hash": payload_hash})
         result = self.app.invoke(resume_command, config=config)
         return self._normalize_result(result, run_id)
 
     def revert_run(self, run_id: str) -> Dict[str, Any]:
         """
-        Executes 1-Click Compensating Rollback across all logged compensating actions in reverse order.
+        Execute deterministic, idempotent 1-Click Compensating Rollback across all logged
+        compensating actions in reverse order. Calling twice never duplicates rollbacks.
         """
         config = {"configurable": {"thread_id": run_id}}
         current_state = self.app.get_state(config)
         if not current_state or not current_state.values:
             raise ValueError(f"No state found for run_id '{run_id}'")
 
+        user_id = current_state.values.get("user_id", "default_user")
         compensating_log = current_state.values.get("compensating_log", [])
         reverted_actions = []
+        all_cache_hits = bool(compensating_log)
 
-        # Execute in reverse chronological order
-        for action in reversed(compensating_log):
+        total = len(compensating_log)
+        for idx, action in enumerate(reversed(compensating_log)):
             tool_name = action["tool_name"]
             params = action["parameters"]
-            idempotency_key = f"revert_{run_id}_{uuid.uuid4().hex[:8]}"
+            # Deterministic key per run & compensating step prevents double-rollback side effects
+            idempotency_key = f"revert:{run_id}:{total - 1 - idx}:{tool_name}"
 
             res = self.registry.execute_tool(
                 tool_name=tool_name,
                 parameters=params,
                 run_id=f"revert_{run_id}",
-                step_id="step_revert",
+                step_id=f"step_revert_{idx}",
                 idempotency_key=idempotency_key,
+                user_id=user_id,
             )
+            is_cache_hit = bool(
+                res.verification and "Cache Hit" in (res.verification.verification_details or "")
+            )
+            if not is_cache_hit:
+                all_cache_hits = False
             reverted_actions.append(res.model_dump(mode="json"))
 
+        status = "ALREADY_REVERTED" if all_cache_hits else "REVERTED"
         return {
             "run_id": run_id,
             "reverted_count": len(reverted_actions),
             "reverted_actions": reverted_actions,
-            "status": "REVERTED",
+            "status": status,
         }
 
-    def stream_run(self, instruction: str, user_id: str = "default_user", run_id: Optional[str] = None):
-        """
-        Streams workflow node updates step-by-step as structured event dicts.
-        Yields events: run_started, intent_extracted, plan_generated, step_executed,
-        summary_synthesized, approval_required, run_completed, run_failed, clarification_needed.
-        """
-        active_run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
+    def stream_run(
+        self,
+        instruction: str,
+        user_id: str = "default_user",
+        run_id: Optional[str] = None,
+        client_request_id: Optional[str] = None,
+    ):
+        """Stream workflow node updates step-by-step as structured event dicts."""
+        active_run_id = self._resolve_run_id(user_id, run_id, client_request_id)
         config = {"configurable": {"thread_id": active_run_id}}
 
         initial_state: AgentState = {
@@ -238,9 +274,7 @@ class AgentOrchestrator:
         decision: ApprovalStatus = ApprovalStatus.APPROVED,
         payload_hash: Optional[str] = None,
     ):
-        """
-        Resumes a paused workflow at SUSPENDED_APPROVAL and streams subsequent step execution.
-        """
+        """Resume a paused workflow at SUSPENDED_APPROVAL and stream subsequent step execution."""
         config = {"configurable": {"thread_id": run_id}}
         current_state = self.app.get_state(config)
         if not current_state or not current_state.values:
@@ -338,14 +372,9 @@ class AgentOrchestrator:
                 }
 
     def _normalize_result(self, result: Dict[str, Any], run_id: str) -> AgentState:
-        """
-        Normalizes the LangGraph execution response.
-        If an interrupt occurred, sets status='SUSPENDED_APPROVAL' and extracts pending approval.
-        """
         config = {"configurable": {"thread_id": run_id}}
         current_state = self.app.get_state(config)
 
-        # Check if the graph is currently halted at an interrupt
         if current_state.tasks:
             for task in current_state.tasks:
                 if hasattr(task, "interrupts") and task.interrupts:

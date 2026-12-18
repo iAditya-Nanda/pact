@@ -1,15 +1,113 @@
+from datetime import datetime, timedelta, timezone
+import re
 import uuid
-from typing import List, Optional, Dict, Any
-from agent.engine.client import LocalLLMClient, local_llm_client
+from typing import Dict, List, Optional, Set
+
 from agent.engine.prompts import DAG_PLANNER_SYSTEM_PROMPT
-from agent.models.intent import ParsedIntent, IntentCategory, ActionType
-from agent.models.plan import ExecutionPlan, PlanStep, RiskTier, StepStatus
+from agent.engine.router import LLMRouter, llm_router
+from agent.models.intent import ActionType, IntentCategory, ParsedIntent
+from agent.models.plan import ExecutionPlan, RiskTier, StepStatus
 from agent.models.preferences import UserPreference
+
+VALID_TOOLS: Set[str] = {
+    "search_emails",
+    "read_email",
+    "draft_email",
+    "send_email",
+    "check_calendar_conflicts",
+    "list_calendar_events",
+    "create_calendar_event",
+    "reschedule_calendar_event",
+    "cancel_calendar_event",
+    "list_tasks",
+    "create_task",
+    "complete_task",
+}
+
+CONSEQUENTIAL_TOOLS: Set[str] = {
+    "send_email",
+    "create_calendar_event",
+    "reschedule_calendar_event",
+    "cancel_calendar_event",
+    "complete_task",
+}
+
+
+def _resolve_date_window(entities: Dict[str, object], default_hour: int = 14) -> tuple[str, str]:
+    """Compute real UTC ISO-like timestamps dynamically instead of hardcoded demo dates."""
+    now = datetime.now(timezone.utc)
+    proposed_date = str(entities.get("proposed_date") or "").lower()
+    target_day = now + timedelta(days=1) if "tomorrow" in proposed_date else now
+
+    hour = default_hour
+    minute = 0
+    raw_time = str(entities.get("proposed_time") or entities.get("time") or "")
+    m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", raw_time.lower())
+    if m:
+        hour = int(m.group(1))
+        minute = int(m.group(2) or 0)
+        ampm = m.group(3)
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+
+    start_dt = target_day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    end_dt = start_dt + timedelta(hours=1)
+    return start_dt.strftime("%Y-%m-%d %H:%M:%S"), end_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _allowed_tools_for_intent(intent: ParsedIntent) -> Set[str]:
+    """
+    Intent-scoped capability allowlist. Prevents an LLM from escalating a QUERY
+    or CREATE intent into destructive tools, without brittle English word matching.
+    """
+    lower = (intent.raw_instruction or "").lower()
+    negated_cancel = bool(re.search(r"\b(don't|do not|never|without)\s+(cancel|delete|remove)\b", lower))
+    negated_send = bool(re.search(r"\b(don't|do not|never|without)\s+(send|email)\b", lower))
+
+    if intent.action == ActionType.QUERY:
+        allowed = {
+            "search_emails",
+            "read_email",
+            "check_calendar_conflicts",
+            "list_calendar_events",
+            "list_tasks",
+        }
+    elif intent.category == IntentCategory.EMAIL:
+        if intent.action == ActionType.CREATE:
+            allowed = {"search_emails", "read_email", "draft_email", "send_email"}
+        else:
+            allowed = {"search_emails", "read_email"}
+    elif intent.category == IntentCategory.CALENDAR:
+        if intent.action == ActionType.CREATE:
+            allowed = {"check_calendar_conflicts", "list_calendar_events", "create_calendar_event"}
+        elif intent.action == ActionType.UPDATE:
+            allowed = {"check_calendar_conflicts", "list_calendar_events", "reschedule_calendar_event"}
+        elif intent.action == ActionType.DELETE:
+            allowed = {"check_calendar_conflicts", "list_calendar_events", "cancel_calendar_event"}
+        else:
+            allowed = {"check_calendar_conflicts", "list_calendar_events"}
+    elif intent.category == IntentCategory.TASK:
+        if intent.action == ActionType.CREATE:
+            allowed = {"list_tasks", "create_task"}
+        elif intent.action in {ActionType.UPDATE, ActionType.DELETE}:
+            allowed = {"list_tasks", "complete_task"}
+        else:
+            allowed = {"list_tasks"}
+    else:
+        allowed = set(VALID_TOOLS)
+
+    if negated_cancel:
+        allowed.discard("cancel_calendar_event")
+    if negated_send:
+        allowed.discard("send_email")
+    return allowed
 
 
 class DAGPlanningService:
-    def __init__(self, client: LocalLLMClient = local_llm_client):
-        self.client = client
+    def __init__(self, router: LLMRouter = llm_router):
+        self.router = router
 
     def generate_plan(
         self,
@@ -18,21 +116,25 @@ class DAGPlanningService:
         run_id: Optional[str] = None,
     ) -> ExecutionPlan:
         """
-        Synthesizes a dependency-aware ExecutionPlan DAG from a validated ParsedIntent.
-        Computes deterministic idempotency keys for all planned steps.
+        Synthesize a dependency-aware ExecutionPlan DAG using the Two-Tier LLMRouter
+        (Tier B 70B+ API for complex/mutating intents; Tier A local for simple queries).
         """
         active_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
         pref_descriptions = []
-        for p in (preferences or []):
+        for p in preferences or []:
             if hasattr(p, "rule_key") and hasattr(p, "constraint_type"):
                 pref_descriptions.append(f"- {p.rule_key} ({p.constraint_type.value}): {p.description}")
             elif isinstance(p, dict):
-                pref_descriptions.append(f"- {p.get('rule_key', '')} ({p.get('constraint_type', 'SOFT')}): {p.get('description', '')}")
+                pref_descriptions.append(
+                    f"- {p.get('rule_key', '')} ({p.get('constraint_type', 'SOFT')}): {p.get('description', '')}"
+                )
             elif isinstance(p, str):
                 pref_descriptions.append(f"- {p}")
         prefs_text = "\n".join(pref_descriptions) if pref_descriptions else "No active preferences."
 
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         prompt = f"""
+Current UTC Time: {now_iso}
 Goal / Objective: "{intent.raw_instruction}"
 Intent Category: {intent.category.value}
 Intent Action: {intent.action.value}
@@ -41,55 +143,39 @@ Extracted Entities: {intent.entities}
 Active User Preferences & Constraints:
 {prefs_text}
 
-Decompose this objective into an ordered DAG of PlanSteps using the available tools.
-Make sure every mutating action (send_email, reschedule_calendar_event, cancel_calendar_event) is marked TIER_1_CONSEQUENTIAL.
+Decompose this objective into an ordered DAG of PlanSteps using only the registered tools.
+Mark every mutating action (send_email, create_calendar_event, reschedule_calendar_event, cancel_calendar_event, complete_task) as TIER_1_CONSEQUENTIAL.
 Return the ExecutionPlan JSON with run_id="{active_run_id}" and plan_id="plan_{uuid.uuid4().hex[:8]}".
 """
         fallback_plan = self._deterministic_fallback_plan(intent, active_run_id)
+        target_tier = self.router.select_tier_for_intent(intent)
 
         try:
-            plan = self.client.generate_structured(
+            plan, _ = self.router.generate_structured(
                 prompt=prompt,
                 system_prompt=DAG_PLANNER_SYSTEM_PROMPT,
                 response_model=ExecutionPlan,
-                model_name=self.client.config.tier_b_model,
-                mock_fallback=fallback_plan,
+                tier=target_tier,
+                deterministic_fallback=fallback_plan,
             )
         except Exception:
             plan = ExecutionPlan.model_validate(fallback_plan)
 
-        # Enforce run_id and compute deterministic idempotency keys on all steps
         plan.run_id = active_run_id
 
-        # Reliability guard: Filter out hallucinated auxiliary tools (e.g. print_to_console, display_output)
-        valid_tools = {
-            "search_emails", "read_email", "draft_email", "send_email",
-            "check_calendar_conflicts", "list_calendar_events", "create_calendar_event",
-            "reschedule_calendar_event", "cancel_calendar_event",
-            "list_tasks", "create_task", "complete_task",
-        }
-        filtered_steps = [s for s in plan.steps if s.tool_name in valid_tools]
+        # Enforce tool validity & intent-scoped capability allowlist
+        allowed_tools = _allowed_tools_for_intent(intent)
+        filtered_steps = [
+            s for s in plan.steps if s.tool_name in VALID_TOOLS and s.tool_name in allowed_tools
+        ]
         if filtered_steps:
             plan.steps = filtered_steps
+        else:
+            plan = ExecutionPlan.model_validate(fallback_plan)
 
-        # Strict intent guardrails: Prevent LLM over-planning destructive actions not requested by the user
-        lower_inst = (intent.raw_instruction or "").lower()
-        if not any(w in lower_inst for w in ["complete", "finish", "done", "mark as completed"]):
-            plan.steps = [s for s in plan.steps if s.tool_name != "complete_task"]
-        if not any(w in lower_inst for w in ["cancel", "delete", "remove", "drop"]):
-            plan.steps = [s for s in plan.steps if s.tool_name != "cancel_calendar_event"]
-        if not any(w in lower_inst for w in ["reschedule", "move", "postpone", "delay", "shift"]):
-            plan.steps = [s for s in plan.steps if s.tool_name != "reschedule_calendar_event"]
-
+        # Normalize risk tiers & compute initial deterministic idempotency keys
         for step in plan.steps:
-            # Auto-enforce TIER_1_CONSEQUENTIAL for known mutating tools, TIER_0_SAFE for read-only
-            if step.tool_name in [
-                "send_email",
-                "create_calendar_event",
-                "reschedule_calendar_event",
-                "cancel_calendar_event",
-                "complete_task",
-            ]:
+            if step.tool_name in CONSEQUENTIAL_TOOLS:
                 step.risk_tier = RiskTier.TIER_1_CONSEQUENTIAL
             else:
                 step.risk_tier = RiskTier.TIER_0_SAFE
@@ -98,190 +184,233 @@ Return the ExecutionPlan JSON with run_id="{active_run_id}" and plan_id="plan_{u
         return plan
 
     def _deterministic_fallback_plan(self, intent: ParsedIntent, run_id: str) -> dict:
-        """Deterministic plan generator matching intent patterns."""
+        """Deterministic plan generator without hardcoded demo email recipients or stale dates."""
         plan_id = f"plan_{uuid.uuid4().hex[:8]}"
         lower = (intent.raw_instruction or "").lower()
+        start_str, end_str = _resolve_date_window(intent.entities)
 
-        if intent.category == IntentCategory.CALENDAR and intent.action in [ActionType.UPDATE, ActionType.DELETE]:
-            tool_name = "cancel_calendar_event" if intent.action == ActionType.DELETE or "cancel" in lower else "reschedule_calendar_event"
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "check_calendar_conflicts",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": intent.entities,
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            step2 = {
-                "step_id": "step_2",
-                "tool_name": tool_name,
-                "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
-                "parameters": intent.entities,
-                "dependencies": ["step_1"],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1, step2]
+        if intent.category == IntentCategory.CALENDAR and intent.action in {ActionType.UPDATE, ActionType.DELETE}:
+            tool_name = (
+                "cancel_calendar_event"
+                if intent.action == ActionType.DELETE or "cancel" in lower
+                else "reschedule_calendar_event"
+            )
+            action_params = dict(intent.entities)
+            if tool_name == "reschedule_calendar_event":
+                action_params.setdefault("new_start", start_str)
+                action_params.setdefault("new_end", end_str)
+
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "check_calendar_conflicts",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"proposed_start": start_str, "proposed_end": end_str},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+                {
+                    "step_id": "step_2",
+                    "tool_name": tool_name,
+                    "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
+                    "parameters": action_params,
+                    "dependencies": ["step_1"],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+            ]
         elif intent.category == IntentCategory.CALENDAR and intent.action == ActionType.CREATE:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "create_calendar_event",
-                "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
-                "parameters": intent.entities,
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1]
+            create_params = dict(intent.entities)
+            create_params.setdefault("title", intent.entities.get("title") or "Scheduled Meeting")
+            create_params.setdefault("start_time", start_str)
+            create_params.setdefault("end_time", end_str)
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "check_calendar_conflicts",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"proposed_start": start_str, "proposed_end": end_str},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+                {
+                    "step_id": "step_2",
+                    "tool_name": "create_calendar_event",
+                    "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
+                    "parameters": create_params,
+                    "dependencies": ["step_1"],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+            ]
         elif intent.category == IntentCategory.CALENDAR and intent.action == ActionType.QUERY:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "check_calendar_conflicts",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            step2 = {
-                "step_id": "step_2",
-                "tool_name": "list_calendar_events",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1, step2]
-        elif intent.category == IntentCategory.EMAIL and (intent.action in [ActionType.CREATE, ActionType.EXECUTE] or "send" in lower):
-            recipient = intent.entities.get("recipient") or intent.entities.get("to") or "samridhisharma041@gmail.com"
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "draft_email",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {
-                    "recipient": recipient,
-                    "subject": "Project Architecture Review & Q4 Sprint Alignment",
-                    "body": "Hi, I have finalized the Chief of Staff system architecture review. - Aditya",
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "check_calendar_conflicts",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"proposed_start": start_str, "proposed_end": end_str},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
                 },
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            step2 = {
-                "step_id": "step_2",
-                "tool_name": "send_email",
-                "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
-                "parameters": {
-                    "recipient": recipient,
-                    "subject": "Project Architecture Review & Q4 Sprint Alignment",
-                    "body": "Hi, I have finalized the Chief of Staff system architecture review. - Aditya",
+                {
+                    "step_id": "step_2",
+                    "tool_name": "list_calendar_events",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
                 },
-                "dependencies": ["step_1"],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1, step2]
+            ]
+        elif intent.category == IntentCategory.EMAIL and (
+            intent.action in {ActionType.CREATE, ActionType.EXECUTE} or "send" in lower
+        ):
+            recipient = intent.entities.get("recipient") or intent.entities.get("to")
+            subject = intent.entities.get("subject") or "Follow-up"
+            body = intent.entities.get("body") or intent.raw_instruction
+            if not recipient:
+                # Never fabricate a recipient email address; query inbox context instead
+                steps = [
+                    {
+                        "step_id": "step_1",
+                        "tool_name": "search_emails",
+                        "risk_tier": RiskTier.TIER_0_SAFE.value,
+                        "parameters": {"query": str(intent.entities.get("person") or ""), "limit": 10},
+                        "dependencies": [],
+                        "idempotency_key": "",
+                        "status": StepStatus.PENDING.value,
+                    }
+                ]
+            else:
+                steps = [
+                    {
+                        "step_id": "step_1",
+                        "tool_name": "draft_email",
+                        "risk_tier": RiskTier.TIER_0_SAFE.value,
+                        "parameters": {"recipient": recipient, "subject": subject, "body": body},
+                        "dependencies": [],
+                        "idempotency_key": "",
+                        "status": StepStatus.PENDING.value,
+                    },
+                    {
+                        "step_id": "step_2",
+                        "tool_name": "send_email",
+                        "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
+                        "parameters": {
+                            "recipient": recipient,
+                            "subject": subject,
+                            "body": body,
+                            "draft_id": "$$.step_1.draft_id",
+                        },
+                        "dependencies": ["step_1"],
+                        "idempotency_key": "",
+                        "status": StepStatus.PENDING.value,
+                    },
+                ]
         elif intent.category == IntentCategory.EMAIL and intent.action == ActionType.QUERY:
-            query = intent.entities.get("query") or intent.entities.get("sender") or ""
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "search_emails",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {"query": query, "limit": 25},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1]
+            query = str(intent.entities.get("query") or intent.entities.get("sender") or "")
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "search_emails",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"query": query, "limit": 25},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                }
+            ]
         elif intent.category == IntentCategory.TASK and intent.action == ActionType.CREATE:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "create_task",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {"title": intent.raw_instruction or "Priority Deliverable", "priority": "HIGH"},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1]
-        elif intent.category == IntentCategory.TASK and intent.action in [ActionType.UPDATE, ActionType.DELETE]:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "complete_task",
-                "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
-                "parameters": intent.entities,
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1]
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "create_task",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"title": intent.raw_instruction or "Priority Deliverable", "priority": "HIGH"},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                }
+            ]
+        elif intent.category == IntentCategory.TASK and intent.action in {ActionType.UPDATE, ActionType.DELETE}:
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "complete_task",
+                    "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
+                    "parameters": dict(intent.entities),
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                }
+            ]
         elif intent.category == IntentCategory.TASK and intent.action == ActionType.QUERY:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "list_tasks",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1]
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "list_tasks",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                }
+            ]
         elif intent.category == IntentCategory.CROSS_APP:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "search_emails",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {"query": intent.entities.get("topic", "")},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            step2 = {
-                "step_id": "step_2",
-                "tool_name": "list_tasks",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {"status": "PENDING"},
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            step3 = {
-                "step_id": "step_3",
-                "tool_name": "check_calendar_conflicts",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": {"duration_minutes": 30},
-                "dependencies": ["step_1", "step_2"],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            step4 = {
-                "step_id": "step_4",
-                "tool_name": "send_email",
-                "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
-                "parameters": {"recipient": intent.entities.get("recipient", "samridhisharma041@gmail.com"), "action": "propose_time"},
-                "dependencies": ["step_3"],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1, step2, step3, step4]
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "search_emails",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"query": str(intent.entities.get("sender") or intent.entities.get("topic") or "")},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+                {
+                    "step_id": "step_2",
+                    "tool_name": "list_tasks",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {"status": "PENDING"},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+                {
+                    "step_id": "step_3",
+                    "tool_name": "create_calendar_event",
+                    "risk_tier": RiskTier.TIER_1_CONSEQUENTIAL.value,
+                    "parameters": {
+                        "title": f"Follow-up: {intent.entities.get('topic', 'Workspace Sync')}",
+                        "start_time": start_str,
+                        "end_time": end_str,
+                    },
+                    "dependencies": ["step_1", "step_2"],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                },
+            ]
         else:
-            step1 = {
-                "step_id": "step_1",
-                "tool_name": "search_emails",
-                "risk_tier": RiskTier.TIER_0_SAFE.value,
-                "parameters": intent.entities,
-                "dependencies": [],
-                "idempotency_key": "",
-                "status": StepStatus.PENDING.value,
-            }
-            steps = [step1]
+            steps = [
+                {
+                    "step_id": "step_1",
+                    "tool_name": "list_calendar_events",
+                    "risk_tier": RiskTier.TIER_0_SAFE.value,
+                    "parameters": {},
+                    "dependencies": [],
+                    "idempotency_key": "",
+                    "status": StepStatus.PENDING.value,
+                }
+            ]
 
         return {
             "plan_id": plan_id,
             "run_id": run_id,
-            "objective": intent.raw_instruction or "Automated execution plan",
+            "objective": intent.raw_instruction or f"{intent.category.value} {intent.action.value}",
             "steps": steps,
             "current_step_index": 0,
             "is_completed": False,

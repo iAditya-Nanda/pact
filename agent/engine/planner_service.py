@@ -114,6 +114,7 @@ class DAGPlanningService:
         intent: ParsedIntent,
         preferences: Optional[List[UserPreference]] = None,
         run_id: Optional[str] = None,
+        replan_reason: Optional[str] = None,
     ) -> ExecutionPlan:
         """
         Synthesize a dependency-aware ExecutionPlan DAG using the Two-Tier LLMRouter
@@ -133,6 +134,11 @@ class DAGPlanningService:
         prefs_text = "\n".join(pref_descriptions) if pref_descriptions else "No active preferences."
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        replan_block = (
+            f"\nPrevious Plan Constraint / Conflict Feedback (MUST AVOID):\n{replan_reason}\n"
+            if replan_reason
+            else ""
+        )
         prompt = f"""
 Current UTC Time: {now_iso}
 Goal / Objective: "{intent.raw_instruction}"
@@ -142,7 +148,7 @@ Extracted Entities: {intent.entities}
 
 Active User Preferences & Constraints:
 {prefs_text}
-
+{replan_block}
 Decompose this objective into an ordered DAG of PlanSteps using only the registered tools.
 Mark every mutating action (send_email, create_calendar_event, reschedule_calendar_event, cancel_calendar_event, complete_task) as TIER_1_CONSEQUENTIAL.
 Return the ExecutionPlan JSON with run_id="{active_run_id}" and plan_id="plan_{uuid.uuid4().hex[:8]}".

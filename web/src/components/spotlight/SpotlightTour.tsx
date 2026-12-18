@@ -23,56 +23,29 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "step_brand",
     targetSelector: "#tour-brand",
-    title: "PACT: Sovereign Chief of Staff",
-    summary: "Unified executive intelligence running locally on your device.",
+    title: "Calm Command Center",
+    summary: "Navigate between Inbox, Calendar, Tasks, PACT Hub, Activity, and Preferences.",
     details:
-      "Coordinates Gmail, Google Calendar, and Tasks into a single proactive command center with zero cloud lag and local privacy.",
-    preferredPlacement: "bottom",
+      "PACT Hub brings your commands, approvals, mail, tasks, and timeline together in one calm workspace.",
+    preferredPlacement: "right",
   },
   {
-    id: "step_workspace_insights",
-    targetSelector: "#tour-workspace-insights",
-    title: "Real-Time Workspace Telemetry",
-    summary: "Continuous streaming across Gmail, Calendar, and Tasks.",
+    id: "step_workspace_launcher",
+    targetSelector: "#tour-workspace-launcher",
+    title: "Workspace Views",
+    summary: "Jump straight into Gmail, Calendar, Tasks, or Activity Logs.",
     details:
-      "Three live engines track unread priority messages, meetings, and active deliverables with real-time Supabase PostgreSQL persistence.",
+      "Counts update as your Google account syncs, and voice input stays ready at the bottom of the sidebar.",
     preferredPlacement: "right",
   },
   {
     id: "step_executive_panel",
     targetSelector: "#tour-executive-panel",
-    title: "Proactive Calendar & Focus Protection",
-    summary: "Automated conflict detection and protected deep work blocks.",
+    title: "Commands & Action Approvals",
+    summary: "Issue cross-app requests and approve outgoing actions cleanly.",
     details:
-      "Continuously guards your schedule integrity, clears meeting collisions, and recommends resolution actions with one-click approval.",
-    preferredPlacement: "left",
-  },
-  {
-    id: "step_ai_mode",
-    targetSelector: "#tour-ai-mode",
-    title: "Cryptographic Safe Mode Governance",
-    summary: "Human-in-the-loop policy gate with verified execution clearance.",
-    details:
-      "In Safe Mode, every consequential outbound action like scheduling meetings or drafting emails requires your explicit approval.",
-    preferredPlacement: "left",
-  },
-  {
-    id: "step_workspace_launcher",
-    targetSelector: "#tour-workspace-launcher",
-    title: "Native In-App Workspace",
-    summary: "Dual-pane desktop workspace with screen control simulation.",
-    details:
-      "Launch full dual-pane Gmail, Calendar, and Tasks directly inside PACT with coordinated sidecar intelligence and live OAuth.",
-    preferredPlacement: "top",
-  },
-  {
-    id: "step_chat_interface",
-    targetSelector: "#tour-chat-interface",
-    title: "Autonomous DAG Planning & Co-Pilot",
-    summary: "Multi-tool dependency graphs and upcoming mobile phone call escalation.",
-    details:
-      "Issue natural voice or text instructions to plan tasks, coordinate meetings, draft emails, and escalate urgent conflicts seamlessly.",
-    preferredPlacement: "top",
+      "Schedule conflicts appear above this card when detected, and outgoing emails or calendar changes require explicit confirmation before executing.",
+    preferredPlacement: "bottom",
   },
 ];
 
@@ -263,29 +236,54 @@ export const SpotlightTour: React.FC<SpotlightTourProps> = ({
     }
   }, [currentStepIndex, cardHeight]);
 
+  const handleClose = useCallback(() => {
+    stopSpeaking();
+    setCurrentStepIndex(0);
+    onClose();
+  }, [onClose]);
+
+  const handleNext = useCallback(() => {
+    stopSpeaking();
+    if (currentStepIndex < TOUR_STEPS.length - 1) {
+      setCurrentStepIndex((prev) => prev + 1);
+    } else {
+      handleClose();
+    }
+  }, [currentStepIndex, handleClose]);
+
+  const handlePrev = useCallback(() => {
+    stopSpeaking();
+    if (currentStepIndex > 0) {
+      setCurrentStepIndex((prev) => prev - 1);
+    }
+  }, [currentStepIndex]);
+
   useEffect(() => {
     if (!isOpen) {
       stopSpeaking();
       return;
     }
 
-    updateTargetRect();
+    const initTimer = setTimeout(() => updateTargetRect(), 0);
     const handleResize = () => updateTargetRect();
     window.addEventListener("resize", handleResize);
     window.addEventListener("scroll", handleResize, true);
 
     return () => {
+      clearTimeout(initTimer);
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", handleResize, true);
     };
   }, [isOpen, updateTargetRect]);
 
-  // 10-Second Auto-Advance Countdown per step ("make each for 10 seconds and then move further!")
+  // 10-Second Auto-Advance Countdown per step
   useEffect(() => {
     if (!isOpen) return;
 
-    setSecondsRemaining(10);
-    setStepProgress(0);
+    const resetTimer = setTimeout(() => {
+      setSecondsRemaining(10);
+      setStepProgress(0);
+    }, 0);
 
     const stepDuration = 10000; // 10 seconds per step
     const intervalTick = 50; // Smooth 50ms progress update
@@ -303,7 +301,6 @@ export const SpotlightTour: React.FC<SpotlightTourProps> = ({
 
       if (elapsed >= stepDuration) {
         clearInterval(timer);
-        // Move to next step or close on final step
         if (currentStepIndex < TOUR_STEPS.length - 1) {
           setCurrentStepIndex((prev) => prev + 1);
         } else {
@@ -312,8 +309,11 @@ export const SpotlightTour: React.FC<SpotlightTourProps> = ({
       }
     }, intervalTick);
 
-    return () => clearInterval(timer);
-  }, [isOpen, currentStepIndex, isPaused]);
+    return () => {
+      clearTimeout(resetTimer);
+      clearInterval(timer);
+    };
+  }, [isOpen, currentStepIndex, isPaused, handleClose]);
 
   // Keyboard navigation: Left/Right arrows and Escape key
   useEffect(() => {
@@ -331,29 +331,7 @@ export const SpotlightTour: React.FC<SpotlightTourProps> = ({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, currentStepIndex]);
-
-  const handleNext = () => {
-    stopSpeaking();
-    if (currentStepIndex < TOUR_STEPS.length - 1) {
-      setCurrentStepIndex((prev) => prev + 1);
-    } else {
-      handleClose();
-    }
-  };
-
-  const handlePrev = () => {
-    stopSpeaking();
-    if (currentStepIndex > 0) {
-      setCurrentStepIndex((prev) => prev - 1);
-    }
-  };
-
-  const handleClose = () => {
-    stopSpeaking();
-    setCurrentStepIndex(0);
-    onClose();
-  };
+  }, [isOpen, handleClose, handleNext, handlePrev]);
 
   if (!isOpen || !step) return null;
 

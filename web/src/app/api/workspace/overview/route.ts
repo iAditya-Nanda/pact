@@ -77,27 +77,21 @@ export async function GET(request: Request) {
           workspace.metrics.emailsThisMonth = liveData.gmail.thisMonthCount;
           workspace.metrics.emailsImportant = liveData.gmail.importantCount;
           workspace.latestEmail = liveData.gmail.latestEmail;
-          if (liveData.gmail.emailsList.length > 0) {
-            workspace.emails = liveData.gmail.emailsList;
-          }
+          workspace.emails = liveData.gmail.emailsList;
 
           // Merge Live Real Google Calendar Metrics
           workspace.metrics.meetingsToday = liveData.calendar.meetingsTodayCount;
           workspace.metrics.thisWeekHours = liveData.calendar.thisWeekHours;
           workspace.metrics.conflicts = liveData.calendar.conflictsCount;
           workspace.nextMeeting = liveData.calendar.nextMeeting;
-          if (liveData.calendar.eventsList.length > 0) {
-            workspace.calendarEvents = liveData.calendar.eventsList;
-          }
+          workspace.calendarEvents = liveData.calendar.eventsList;
 
           // Merge Live Real Google Tasks Metrics
           workspace.metrics.activeTasks = liveData.tasks.activeTasksCount;
           workspace.metrics.dueToday = liveData.tasks.dueTodayCount;
           workspace.metrics.overdue = liveData.tasks.overdueCount;
           workspace.topAction = liveData.tasks.topAction;
-          if (liveData.tasks.tasksList.length > 0) {
-            workspace.tasks = liveData.tasks.tasksList;
-          }
+          workspace.tasks = liveData.tasks.tasksList;
 
           isLiveGoogleData = true;
           isDevBypass = Boolean(liveData.isDevBypass);

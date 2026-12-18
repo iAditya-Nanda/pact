@@ -36,11 +36,16 @@ interface ChatMessage {
   id: string;
   sender: 'user' | 'ai';
   text: string;
+  runId?: string | null;
   hitlApproval?: {
+    approval_id?: string;
+    run_id?: string;
     tool_name?: string;
     summary?: string;
     payload_hash?: string;
     payload?: any;
+    is_reversible?: boolean;
+    policy_warnings?: string[];
   } | null;
 }
 
@@ -108,11 +113,21 @@ export default function CopilotScreen() {
 
   const handleAuthorizeClearance = async (approval: any) => {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    let confirmationText = `Clearance authorized. Action '${approval?.tool_name}' executed idempotently.`;
     if (approval?.payload_hash) {
-      await approveAction(approval.tool_name || 'action', approval.payload_hash);
+      const res = await approveAction(
+        approval.approval_id || approval.tool_name || 'action',
+        approval.payload_hash,
+        approval.run_id,
+        'APPROVED'
+      );
+      if (res?.success === false) {
+        confirmationText = res.error || 'Clearance authorization failed.';
+      } else if (res?.finalSummary) {
+        confirmationText = res.finalSummary;
+      }
     }
 
-    const confirmationText = `Clearance authorized. Action '${approval.tool_name}' executed idempotently.`;
     setMessages((prev) => [
       ...prev,
       {

@@ -1,5 +1,5 @@
 import json
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional
 from agent.db.connection import DatabaseManager, db_manager
 from agent.models.plan import RiskTier, StepStatus
 
@@ -8,13 +8,23 @@ class AuditRepository:
     def __init__(self, manager: DatabaseManager = db_manager):
         self.manager = manager
 
-    def get_by_idempotency_key(self, idempotency_key: str) -> Optional[Dict[str, Any]]:
+    def get_by_idempotency_key(
+        self,
+        idempotency_key: str,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Look up an action by its deterministic idempotency key to prevent duplicate execution."""
         with self.manager.get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM agent_actions WHERE idempotency_key = ?",
-                (idempotency_key,),
-            ).fetchone()
+            if user_id:
+                row = conn.execute(
+                    "SELECT * FROM agent_actions WHERE idempotency_key = ? AND user_id = ?",
+                    (idempotency_key, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM agent_actions WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
             if not row:
                 return None
             return self._row_to_dict(row)
@@ -29,20 +39,22 @@ class AuditRepository:
         parameters: Dict[str, Any],
         payload_hash: str,
         idempotency_key: str,
+        user_id: str = "default_user",
     ) -> None:
         """Record the initiation of an agent action."""
         with self.manager.get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO agent_actions 
-                (action_id, run_id, step_id, tool_name, risk_tier, status, parameters_json, payload_hash, idempotency_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (action_id, user_id, run_id, step_id, tool_name, risk_tier, status, parameters_json, payload_hash, idempotency_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(idempotency_key) DO UPDATE SET
                     status = excluded.status,
                     updated_at = CURRENT_TIMESTAMP;
                 """,
                 (
                     action_id,
+                    user_id,
                     run_id,
                     step_id,
                     tool_name,
@@ -96,18 +108,25 @@ class AuditRepository:
                 ),
             )
 
-    def get_run_history(self, run_id: str) -> List[Dict[str, Any]]:
+    def get_run_history(self, run_id: str, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Retrieve full chronological audit trail for a specific run."""
         with self.manager.get_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM agent_actions WHERE run_id = ? ORDER BY created_at ASC",
-                (run_id,),
-            ).fetchall()
+            if user_id:
+                rows = conn.execute(
+                    "SELECT * FROM agent_actions WHERE run_id = ? AND user_id = ? ORDER BY created_at ASC",
+                    (run_id, user_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM agent_actions WHERE run_id = ? ORDER BY created_at ASC",
+                    (run_id,),
+                ).fetchall()
             return [self._row_to_dict(r) for r in rows]
 
     def _row_to_dict(self, row) -> Dict[str, Any]:
         return {
             "action_id": row["action_id"],
+            "user_id": row["user_id"] if "user_id" in row.keys() else "default_user",
             "run_id": row["run_id"],
             "step_id": row["step_id"],
             "tool_name": row["tool_name"],

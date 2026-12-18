@@ -18,11 +18,33 @@ class AgentOrchestrator:
         self.manager = manager
         self.registry = registry or ToolRegistry(manager=manager)
         self.engine = WorkflowEngine(manager=manager, registry=self.registry)
+        self.conn = None
+        self.checkpointer = self._init_checkpointer(manager)
+        self.app = self.engine.graph.compile(checkpointer=self.checkpointer)
+
+    def _init_checkpointer(self, manager):
+        """
+        Use PostgresSaver when Postgres is active and langgraph-checkpoint-postgres is installed;
+        otherwise use SqliteSaver on manager.db_path.
+        """
+        if manager.is_postgres:
+            try:
+                from langgraph.checkpoint.postgres import PostgresSaver
+                import psycopg
+
+                pg_conn = psycopg.connect(manager.dsn, autocommit=True)
+                saver = PostgresSaver(pg_conn)
+                saver.setup()
+                self.conn = pg_conn
+                return saver
+            except Exception:
+                pass
+
         self.conn = sqlite3.connect(str(manager.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.checkpointer = SqliteSaver(self.conn)
-        self.checkpointer.setup()
-        self.app = self.engine.graph.compile(checkpointer=self.checkpointer)
+        saver = SqliteSaver(self.conn)
+        saver.setup()
+        return saver
 
     @staticmethod
     def _resolve_run_id(
@@ -73,15 +95,20 @@ class AgentOrchestrator:
         run_id: str,
         decision: ApprovalStatus = ApprovalStatus.APPROVED,
         payload_hash: Optional[str] = None,
+        caller_user_id: Optional[str] = None,
     ) -> AgentState:
         """
         Resume a paused workflow at SUSPENDED_APPROVAL using LangGraph Command(resume=...).
-        Validates cryptographic payload hash before authorizing execution.
+        Validates cryptographic payload hash and optional tenant ownership before authorizing execution.
         """
         config = {"configurable": {"thread_id": run_id}}
         current_state = self.app.get_state(config)
         if not current_state or not current_state.values:
             raise ValueError(f"No checkpoint found for run_id '{run_id}'")
+
+        owner_id = current_state.values.get("user_id")
+        if caller_user_id and owner_id and caller_user_id != owner_id:
+            raise PermissionError("Forbidden: run belongs to a different user")
 
         pending = None
         for task in current_state.tasks:
@@ -104,7 +131,7 @@ class AgentOrchestrator:
         result = self.app.invoke(resume_command, config=config)
         return self._normalize_result(result, run_id)
 
-    def revert_run(self, run_id: str) -> Dict[str, Any]:
+    def revert_run(self, run_id: str, caller_user_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Execute deterministic, idempotent 1-Click Compensating Rollback across all logged
         compensating actions in reverse order. Calling twice never duplicates rollbacks.
@@ -115,6 +142,8 @@ class AgentOrchestrator:
             raise ValueError(f"No state found for run_id '{run_id}'")
 
         user_id = current_state.values.get("user_id", "default_user")
+        if caller_user_id and user_id != caller_user_id:
+            raise PermissionError("Forbidden: run belongs to a different user")
         compensating_log = current_state.values.get("compensating_log", [])
         reverted_actions = []
         all_cache_hits = bool(compensating_log)

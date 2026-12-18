@@ -1,12 +1,18 @@
 import { Platform } from 'react-native';
 
 // Dynamic host resolution: Try local reverse port first, then Wi-Fi LAN IP, then fallback
-let cachedBaseUrl = 'http://127.0.0.1:3000';
-let cachedAgentUrl = 'http://127.0.0.1:8000';
+const ENV_API_URL = process.env.EXPO_PUBLIC_API_URL?.replace(/\/+$/, '');
+let cachedBaseUrl = ENV_API_URL || 'http://127.0.0.1:3000';
+let cachedAgentUrl = process.env.EXPO_PUBLIC_AGENT_API_URL?.replace(/\/+$/, '') || 'http://127.0.0.1:8000';
 
 const CANDIDATE_HOSTS = ['10.0.2.2', '127.0.0.1', '172.19.178.186', '10.112.54.186', 'localhost'];
 
 export async function resolveApiHost(): Promise<string> {
+  if (ENV_API_URL) {
+    cachedBaseUrl = ENV_API_URL;
+    return cachedBaseUrl;
+  }
+  for (const host of CANDIDATE_HOSTS) {
   for (const host of CANDIDATE_HOSTS) {
     try {
       const controller = new AbortController();
@@ -184,9 +190,11 @@ export async function updateWorkspaceSettings(settings: {
 
 export async function sendChatMessage(
   message: string,
-  mode: 'safe' | 'turbo' = 'safe'
+  mode: 'safe' | 'turbo' = 'safe',
+  userId: string = 'default_user'
 ): Promise<{
   reply: string;
+  runId?: string | null;
   hitlApproval?: any;
   executionPlan?: any;
   tabAction?: string;
@@ -195,12 +203,17 @@ export async function sendChatMessage(
   const baseUrl = await resolveApiHost();
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
+    const timer = setTimeout(() => controller.abort(), 15000);
 
     const res = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, mode }),
+      body: JSON.stringify({
+        message,
+        mode,
+        userId,
+        clientRequestId: `mob_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      }),
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -237,9 +250,33 @@ export async function sendChatMessage(
   };
 }
 
-export async function approveAction(actionId: string, idempotencyKey: string) {
+export async function approveAction(
+  actionId: string,
+  idempotencyKey: string,
+  runId?: string,
+  decision: 'APPROVED' | 'REJECTED' = 'APPROVED'
+) {
   const baseUrl = await resolveApiHost();
   try {
+    if (runId) {
+      const res = await fetch(`${baseUrl}/api/actions/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          run_id: runId,
+          decision,
+          payload_hash: idempotencyKey,
+          actionId,
+          idempotencyKey,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return data;
+      }
+      return { success: false, error: data.error || 'Approval rejected' };
+    }
+
     const res = await fetch(`${baseUrl}/api/workspace/overview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -251,5 +288,5 @@ export async function approveAction(actionId: string, idempotencyKey: string) {
   } catch (err) {
     console.warn('[API] Approve action error:', err);
   }
-  return { success: true, message: 'Action approved and executed idempotently.' };
+  return { success: false, message: 'Unable to reach approval gateway.' };
 }

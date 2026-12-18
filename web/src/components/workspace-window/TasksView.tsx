@@ -16,7 +16,6 @@ import {
   ChevronDown,
   ChevronRight,
   ListTodo,
-  Sparkles,
 } from "lucide-react";
 import { WorkspaceTask } from "@/lib/workspace-service";
 
@@ -52,12 +51,11 @@ export const TasksView: React.FC<TasksViewProps> = ({
 
   // Synchronize when initialTasks prop updates
   React.useEffect(() => {
-    setEventsSync();
+    const timer = setTimeout(() => {
+      setTasks(initialTasks);
+    }, 0);
+    return () => clearTimeout(timer);
   }, [initialTasks]);
-
-  const setEventsSync = () => {
-    setTasks(initialTasks);
-  };
 
   const handleToggleStar = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();

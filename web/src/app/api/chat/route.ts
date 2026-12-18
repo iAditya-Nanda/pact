@@ -128,7 +128,7 @@ function detectNavigationIntent(message: string): TabNavigationResult {
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { message, mode, activeApp, userId = "default_user" } = body;
+    const { message, mode, activeApp, userId = "default_user", clientRequestId } = body;
 
     if (!message || typeof message !== "string") {
       return NextResponse.json(
@@ -139,25 +139,35 @@ export async function POST(request: Request) {
 
     const nav = detectNavigationIntent(message);
     const workspace = readWorkspace();
-    const lower = message.toLowerCase();
 
     let responseText = nav.navigationReply || "";
     let updatedWorkspace = workspace;
     let hitlApproval = null;
     let executionPlan = null;
+    let executionHistory: any[] = [];
+    let compensatingLog: any[] = [];
+    let runId: string | null = null;
+    let runStatus: string | null = null;
     let backendUsed = false;
 
-    // Attempt delegating to Python FastAPI LangGraph Gateway on port 8000
+    // Attempt delegating to Python FastAPI LangGraph Gateway
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const authHeader = request.headers.get("authorization");
+      if (authHeader) {
+        headers["Authorization"] = authHeader;
+      }
 
       const agentRes = await fetch(`${AGENT_BACKEND_URL}/api/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           instruction: message,
           user_id: userId,
+          client_request_id: clientRequestId || undefined,
         }),
         signal: controller.signal,
       });
@@ -167,7 +177,11 @@ export async function POST(request: Request) {
       if (agentRes.ok) {
         const agentData = await agentRes.json();
         backendUsed = true;
+        runId = agentData.run_id || null;
+        runStatus = agentData.status || null;
         executionPlan = agentData.plan;
+        executionHistory = agentData.execution_history || [];
+        compensatingLog = agentData.compensating_log || [];
         updatedWorkspace = readWorkspace();
 
         if (agentData.status === "SUSPENDED_APPROVAL" && agentData.pending_approval) {
@@ -186,7 +200,6 @@ export async function POST(request: Request) {
         }
       }
     } catch {
-      // Backend not running or timeout; seamlessly continue with deterministic local engine
       backendUsed = false;
     }
 
@@ -203,11 +216,15 @@ export async function POST(request: Request) {
     return NextResponse.json({
       success: true,
       reply: responseText,
+      runId,
+      status: runStatus,
       tabAction: nav.tabAction,
       targetTab: nav.targetTab,
       workspace: updatedWorkspace,
       hitlApproval,
       executionPlan,
+      executionHistory,
+      compensatingLog,
       backendUsed,
     });
   } catch (error: any) {

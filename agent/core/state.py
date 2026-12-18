@@ -1,7 +1,4 @@
-from typing import Dict, Any, List, Optional, TypedDict
-from agent.models.intent import ParsedIntent
-from agent.models.plan import ExecutionPlan, PlanStep
-from agent.models.approval import ApprovalRequest, ApprovalResponse
+from typing import Any, Dict, List, Optional, TypedDict
 
 
 class AgentState(TypedDict, total=False):
@@ -21,6 +18,8 @@ class AgentState(TypedDict, total=False):
     # Execution Plan
     plan: Optional[Dict[str, Any]]
     current_step_id: Optional[str]
+    replan_count: int
+    replan_reason: Optional[str]
 
     # Governance & Human-in-the-Loop
     pending_approval: Optional[Dict[str, Any]]

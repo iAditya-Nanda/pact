@@ -361,54 +361,17 @@ export async function fetchLiveCalendar(accessToken: string): Promise<{ data: Li
       return {
         apiDisabled: true,
         data: {
-          meetingsTodayCount: 3,
-          thisWeekHours: "14.5h",
-          conflictsCount: 1,
+          meetingsTodayCount: 0,
+          thisWeekHours: "0h",
+          conflictsCount: 0,
           nextMeeting: {
-            id: "evt_dev_01",
-            title: "Architecture Strategy & Sprint Review",
-            time: "11:30 AM • Google Meet",
-            location: "Google Meet",
+            id: "",
+            title: "Enable Google Calendar API to sync events",
+            time: "",
+            location: "",
             conflictDetected: false,
           },
-          eventsList: [
-            {
-              id: "evt_dev_01",
-              title: "Architecture Strategy & Sprint Review",
-              description: "Cross-system token synchronization and agent execution review.",
-              startTime: "11:30 AM",
-              endTime: "12:15 PM",
-              location: "Google Meet",
-              status: "confirmed",
-              conflictDetected: false,
-              isToday: true,
-              hours: 0.75,
-            },
-            {
-              id: "evt_dev_02",
-              title: "Client Technical Debrief",
-              description: "Requires clearance: Overlaps with protected Focus Block.",
-              startTime: "2:00 PM",
-              endTime: "3:00 PM",
-              location: "Google Meet",
-              status: "confirmed",
-              conflictDetected: true,
-              isToday: true,
-              hours: 1,
-            },
-            {
-              id: "evt_dev_03",
-              title: "Protected Deep Work Focus Block",
-              description: "Automated focus block protection.",
-              startTime: "2:30 PM",
-              endTime: "4:00 PM",
-              location: "Quiet Focus",
-              status: "confirmed",
-              conflictDetected: true,
-              isToday: true,
-              hours: 1.5,
-            },
-          ],
+          eventsList: [],
         },
       };
     }
@@ -475,10 +438,12 @@ export async function fetchLiveCalendar(accessToken: string): Promise<{ data: Li
 
   let weeklyHoursTotal = 0;
   let conflictsCount = 0;
+  let weekItems: any[] = [];
+  const conflictEventIds = new Set<string>();
 
   if (weekRes.ok) {
     const weekData = await weekRes.json();
-    const weekItems: any[] = weekData.items || [];
+    weekItems = weekData.items || [];
 
     for (const ev of weekItems) {
       if (ev.start?.dateTime && ev.end?.dateTime) {
@@ -500,22 +465,30 @@ export async function fetchLiveCalendar(accessToken: string): Promise<{ data: Li
       const nextStart = new Date(sorted[i + 1].start.dateTime).getTime();
       if (nextStart < currentEnd) {
         conflictsCount++;
+        if (sorted[i].id) conflictEventIds.add(sorted[i].id);
+        if (sorted[i + 1].id) conflictEventIds.add(sorted[i + 1].id);
       }
     }
   }
 
-  const eventsList: WorkspaceCalendarEvent[] = todayEvents.map((ev: any) => ({
-    id: ev.id,
-    title: ev.summary || "(No Title)",
-    description: ev.description || "",
-    startTime: ev.start?.dateTime || ev.start?.date || "",
-    endTime: ev.end?.dateTime || ev.end?.date || "",
-    location: ev.location || (ev.hangoutLink ? "Google Meet" : "Online"),
-    status: "confirmed" as const,
-    conflictDetected: false,
-    isToday: true,
-    hours: calculateEventDuration(ev.start?.dateTime, ev.end?.dateTime),
-  }));
+  const todayYmd = now.toISOString().split("T")[0];
+  const sourceItems = weekItems.length > 0 ? weekItems : todayEvents;
+  const eventsList: WorkspaceCalendarEvent[] = sourceItems.map((ev: any) => {
+    const rawStart = ev.start?.dateTime || ev.start?.date || "";
+    const isTodayEvt = rawStart.startsWith(todayYmd);
+    return {
+      id: ev.id,
+      title: ev.summary || "(No Title)",
+      description: ev.description || "",
+      startTime: rawStart,
+      endTime: ev.end?.dateTime || ev.end?.date || "",
+      location: ev.location || (ev.hangoutLink ? "Google Meet" : "Online"),
+      status: "confirmed" as const,
+      conflictDetected: conflictEventIds.has(ev.id),
+      isToday: isTodayEvt,
+      hours: calculateEventDuration(ev.start?.dateTime, ev.end?.dateTime),
+    };
+  });
 
   return {
     apiDisabled: false,
@@ -550,47 +523,16 @@ export async function fetchLiveTasks(accessToken: string): Promise<{ data: LiveT
       return {
         apiDisabled: true,
         data: {
-          activeTasksCount: 5,
-          dueTodayCount: 2,
+          activeTasksCount: 0,
+          dueTodayCount: 0,
           overdueCount: 0,
           topAction: {
-            id: "tsk_dev_01",
-            title: "Resolve Calendar Focus Block Overlap",
-            description: "Approve AI clearance to move Client Technical Debrief to 3:30 PM",
-            priority: "urgent",
+            id: "",
+            title: "Enable Google Tasks API to sync tasks",
+            description: "",
+            priority: "normal",
           },
-          tasksList: [
-            {
-              id: "tsk_dev_01",
-              title: "Resolve Calendar Focus Block Overlap",
-              description: "Approve AI clearance to move Client Technical Debrief to 3:30 PM",
-              dueDate: "Today, 3:30 PM",
-              priority: "urgent",
-              status: "pending",
-              isDueToday: true,
-              isOverdue: false,
-            },
-            {
-              id: "tsk_dev_02",
-              title: "Verify OAuth token scopes and idempotency keys",
-              description: "Ensure HMAC SHA-256 idempotency locks are respected on retries",
-              dueDate: "Today, 6:00 PM",
-              priority: "high",
-              status: "pending",
-              isDueToday: true,
-              isOverdue: false,
-            },
-            {
-              id: "tsk_dev_03",
-              title: "Deploy production build to App Hosting / Vercel",
-              description: "Execute next build verification and environment sanity checks",
-              dueDate: "Tomorrow, 11:00 AM",
-              priority: "medium",
-              status: "pending",
-              isDueToday: false,
-              isOverdue: false,
-            },
-          ],
+          tasksList: [],
         },
       };
     }

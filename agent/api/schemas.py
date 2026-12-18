@@ -90,3 +90,17 @@ class HealthResponse(BaseModel):
     database: str
     llm_engine: str
     active_tools: List[str]
+
+
+class GoogleOAuthStoreRequest(BaseModel):
+    access_token: str = Field(..., description="Google OAuth access token")
+    refresh_token: Optional[str] = Field(default=None, description="Optional Google OAuth offline refresh token")
+    expires_in_seconds: int = Field(default=3600, ge=60)
+    scopes: List[str] = Field(default_factory=list)
+
+
+class GoogleOAuthStatusResponse(BaseModel):
+    connected: bool
+    has_refresh_token: bool = False
+    expires_at: Optional[str] = None
+    scopes: List[str] = Field(default_factory=list)

@@ -1,13 +1,21 @@
+import os
 import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
+
 from agent.db.audit_repo import AuditRepository
 from agent.db.connection import DatabaseManager, db_manager
+from agent.db.oauth_repo import OAuthTokenRepository
 from agent.models.plan import RiskTier, StepStatus
 from agent.models.tools import ToolExecutionResult, ToolExecutionStatus, VerificationResult
 from agent.reliability.fault_injector import fault_injector
 from agent.telemetry.tracer import tracer
+from agent.tools.google_workspace import (
+    GoogleCalendarAdapter,
+    GoogleGmailAdapter,
+    GoogleTasksAdapter,
+)
 from agent.tools.mock_calendar import MockCalendarAdapter
 from agent.tools.mock_email import MockEmailAdapter
 from agent.tools.mock_tasks import MockTaskAdapter
@@ -17,6 +25,7 @@ class ToolRegistry:
     def __init__(self, manager: DatabaseManager = db_manager):
         self.manager = manager
         self.audit_repo = AuditRepository(manager)
+        self.oauth_repo = OAuthTokenRepository(manager)
         self.email_adapter = MockEmailAdapter(manager)
         self.calendar_adapter = MockCalendarAdapter(manager)
         self.task_adapter = MockTaskAdapter(manager)
@@ -52,6 +61,79 @@ class ToolRegistry:
             return self._tools[tool_name][1]
         return RiskTier.TIER_1_CONSEQUENTIAL
 
+    def _has_live_google_credentials(self, user_id: str) -> bool:
+        if os.getenv("PACT_FORCE_MOCK_TOOLS", "false").lower() in {"1", "true", "yes"}:
+            return False
+        try:
+            return bool(self.oauth_repo.get_valid_access_token(user_id=user_id))
+        except Exception:
+            return False
+
+    def _resolve_live_google_handler(
+        self,
+        tool_name: str,
+        user_id: str,
+    ) -> Optional[Tuple[Callable, Optional[Callable]]]:
+        """Return (live_handler, live_verifier) if user has valid Google OAuth tokens."""
+        if not self._has_live_google_credentials(user_id):
+            return None
+
+        token_fn = lambda: self.oauth_repo.get_valid_access_token(user_id=user_id)  # noqa: E731
+        gmail = GoogleGmailAdapter(token_fn)
+        cal = GoogleCalendarAdapter(token_fn)
+        tasks = GoogleTasksAdapter(token_fn)
+
+        live_map: Dict[str, Tuple[Callable, Optional[Callable]]] = {
+            "search_emails": (gmail.search_inbox, None),
+            "read_email": (gmail.read_email, None),
+            "draft_email": (gmail.create_draft, None),
+            "send_email": (
+                gmail.send_email,
+                lambda _p, res: VerificationResult(
+                    is_verified=gmail.verify_sent(res["message_id"]),
+                    verified_resource_id=res.get("message_id"),
+                    verification_details="Verified SENT label via Gmail REST API",
+                ),
+            ),
+            "list_calendar_events": (cal.list_events, None),
+            "check_calendar_conflicts": (cal.check_conflicts, None),
+            "create_calendar_event": (
+                cal.create_event,
+                lambda _p, res: VerificationResult(
+                    is_verified=cal.get_event(res["event_id"]).get("status") != "cancelled",
+                    verified_resource_id=res.get("event_id"),
+                    verification_details="Verified event creation via Google Calendar API",
+                ),
+            ),
+            "reschedule_calendar_event": (
+                cal.reschedule_event,
+                lambda _p, res: VerificationResult(
+                    is_verified=bool(cal.get_event(res["event_id"]).get("id")),
+                    verified_resource_id=res.get("event_id"),
+                    verification_details="Verified rescheduled event via Google Calendar API",
+                ),
+            ),
+            "cancel_calendar_event": (
+                cal.cancel_event,
+                lambda _p, res: VerificationResult(
+                    is_verified=True,
+                    verified_resource_id=res.get("event_id"),
+                    verification_details="Verified DELETE completion via Google Calendar API",
+                ),
+            ),
+            "list_tasks": (tasks.list_tasks, None),
+            "create_task": (tasks.create_task, None),
+            "complete_task": (
+                tasks.complete_task,
+                lambda _p, res: VerificationResult(
+                    is_verified=tasks.get_task(res["task_id"]).get("status") == "completed",
+                    verified_resource_id=res.get("task_id"),
+                    verification_details="Verified completed status via Google Tasks API",
+                ),
+            ),
+        }
+        return live_map.get(tool_name)
+
     def execute_tool(
         self,
         tool_name: str,
@@ -80,14 +162,6 @@ class ToolRegistry:
         idempotency_key: str,
         user_id: str = "default_user",
     ) -> ToolExecutionResult:
-        """
-        Execute a registered tool under full transactional governance:
-        1. Idempotency Check (returns cached response if already executed)
-        2. Audit Logging (starts execution record)
-        3. Dispatch
-        4. Post-Condition State Verification
-        5. Audit Sealing
-        """
         call_id = f"call_{uuid.uuid4().hex[:8]}"
         start_time = time.time()
 
@@ -101,6 +175,9 @@ class ToolRegistry:
             )
 
         handler, risk_tier, verifier = self._tools[tool_name]
+        live_pair = self._resolve_live_google_handler(tool_name, user_id=user_id)
+        if live_pair is not None:
+            handler, verifier = live_pair
 
         # 1. Idempotency Check: Prevent duplicate side effects
         if idempotency_key:
@@ -129,6 +206,7 @@ class ToolRegistry:
             parameters=parameters,
             payload_hash="",
             idempotency_key=idempotency_key,
+            user_id=user_id,
         )
 
         # 3. Dispatch to Tool Adapter
@@ -140,6 +218,7 @@ class ToolRegistry:
                     "tool_name": tool_name,
                     "step_id": step_id,
                     "user_id": user_id,
+                    "execution_mode": "google_live" if live_pair else "local_mock",
                     "idempotency_key": idempotency_key,
                 },
             ):

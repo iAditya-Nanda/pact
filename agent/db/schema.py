@@ -1,4 +1,3 @@
-import sqlite3
 from agent.db.connection import DatabaseManager, db_manager
 
 SCHEMA_SQL = """
@@ -20,6 +19,7 @@ CREATE TABLE IF NOT EXISTS user_preferences (
 -- 2. Agent Action Audit & Idempotency Ledger
 CREATE TABLE IF NOT EXISTS agent_actions (
     action_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default_user',
     run_id TEXT NOT NULL,
     step_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS agent_actions (
 -- 3. Mock Email Store (Local Development & Testing)
 CREATE TABLE IF NOT EXISTS mock_emails (
     email_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default_user',
     sender TEXT NOT NULL,
     recipient TEXT NOT NULL,
     subject TEXT NOT NULL,
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS mock_emails (
 -- 4. Mock Calendar Store (Local Development & Testing)
 CREATE TABLE IF NOT EXISTS mock_calendar_events (
     event_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default_user',
     title TEXT NOT NULL,
     description TEXT,
     start_time TIMESTAMP NOT NULL,
@@ -64,6 +66,7 @@ CREATE TABLE IF NOT EXISTS mock_calendar_events (
 -- 5. Mock Tasks Store (Local Development & Testing)
 CREATE TABLE IF NOT EXISTS mock_tasks (
     task_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default_user',
     title TEXT NOT NULL,
     description TEXT,
     due_date TIMESTAMP,
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS mock_tasks (
 -- 6. Proactive Alerts Store
 CREATE TABLE IF NOT EXISTS proactive_alerts (
     alert_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default_user',
     alert_type TEXT NOT NULL, -- CONFLICT, DEADLINE, STALE_THREAD
     title TEXT NOT NULL,
     description TEXT NOT NULL,
@@ -86,6 +90,7 @@ CREATE TABLE IF NOT EXISTS proactive_alerts (
 -- 7. Distributed Execution Telemetry & Tracing Spans
 CREATE TABLE IF NOT EXISTS execution_spans (
     span_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'default_user',
     trace_id TEXT NOT NULL,
     parent_span_id TEXT,
     name TEXT NOT NULL,
@@ -110,6 +115,19 @@ CREATE TABLE IF NOT EXISTS security_events (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 9. Encrypted OAuth Token Vault (Per-User Provider Credentials)
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    user_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'google',
+    access_token_enc TEXT NOT NULL,
+    refresh_token_enc TEXT,
+    expires_at TEXT,
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, provider)
+);
+
 -- Indices for performance and deterministic lookups
 CREATE INDEX IF NOT EXISTS idx_actions_idempotency ON agent_actions(idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_actions_run ON agent_actions(run_id);
@@ -120,10 +138,35 @@ CREATE INDEX IF NOT EXISTS idx_sec_events_user ON security_events(user_id);
 """
 
 
+def _ensure_tenant_columns(manager: DatabaseManager) -> None:
+    """Safely migrate legacy local SQLite tables to include user_id."""
+    if manager.is_postgres:
+        return
+    tables = [
+        "agent_actions",
+        "mock_emails",
+        "mock_calendar_events",
+        "mock_tasks",
+        "proactive_alerts",
+        "execution_spans",
+    ]
+    with manager.get_connection() as conn:
+        for tbl in tables:
+            cols = {
+                r["name"]
+                for r in conn.execute(f"PRAGMA table_info({tbl});").fetchall()
+            }
+            if cols and "user_id" not in cols:
+                conn.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default_user';"
+                )
+
+
 def init_database(manager: DatabaseManager = db_manager, sync_live: bool = True) -> None:
     """Initialize all core tables and indices, and sync live workspace data."""
     with manager.get_connection() as conn:
         conn.executescript(SCHEMA_SQL)
+    _ensure_tenant_columns(manager)
     seed_mock_data(manager)
     if sync_live and (manager.is_postgres or str(manager.db_path).endswith("pact_agent.db")):
         sync_workspace_data(manager)
@@ -141,7 +184,7 @@ def normalize_time_str(time_str: str) -> str:
         dt = datetime.strptime(clean, "%I:%M %p")
         return f"2026-10-31 {dt.strftime('%H:%M:%S')}"
     except Exception:
-        return f"2026-10-31 10:00:00"
+        return "2026-10-31 10:00:00"
 
 
 def sync_workspace_data(manager: DatabaseManager = db_manager) -> None:

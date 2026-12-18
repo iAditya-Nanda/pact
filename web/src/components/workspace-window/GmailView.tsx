@@ -12,7 +12,7 @@ import {
   Send,
   ChevronRight,
   ChevronLeft,
-  Sparkles,
+  MessageSquare,
   Inbox,
   Clock,
   FileText,
@@ -38,6 +38,7 @@ interface GmailViewProps {
   onRefresh?: () => void;
   isRefreshing?: boolean;
   onAskAiAboutEmail?: (email: WorkspaceEmail) => void;
+  onSendViaAgent?: (payload: { to: string; subject: string; body: string }) => void;
 }
 
 export const GmailView: React.FC<GmailViewProps> = ({
@@ -47,6 +48,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
   onRefresh,
   isRefreshing = false,
   onAskAiAboutEmail,
+  onSendViaAgent,
 }) => {
   // Navigation, Folder, and Search state
   const [folder, setFolder] = useState<"inbox" | "starred" | "sent" | "drafts">("inbox");
@@ -112,27 +114,30 @@ export const GmailView: React.FC<GmailViewProps> = ({
   const handleSendDraft = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!composeTo.trim()) return;
-    setComposeSent(true);
-    setTimeout(() => {
-      setComposeSent(false);
+    if (onSendViaAgent) {
+      onSendViaAgent({
+        to: composeTo.trim(),
+        subject: composeSubject.trim() || "Follow-up",
+        body: composeBody.trim(),
+      });
       setIsComposing(false);
       setComposeTo("");
       setComposeSubject("");
       setComposeBody("");
-      setToastMessage("Message sent successfully.");
-      setTimeout(() => setToastMessage(null), 3000);
-    }, 800);
+      setToastMessage("Queued email in Copilot for your approval.");
+      setTimeout(() => setToastMessage(null), 3500);
+      return;
+    }
+    setToastMessage("Connect Copilot handler to transmit email.");
+    setTimeout(() => setToastMessage(null), 3000);
   };
 
   return (
-    <div className="h-full flex flex-col bg-[#f6f8fc] dark:bg-[#111318] text-[#1f1f1f] dark:text-[#e2e2e6] overflow-hidden relative select-none">
+    <div className="h-full flex flex-col bg-[#f6f8fc] dark:bg-[#111318] text-[#1f1f1f] dark:text-[#e2e2e6] overflow-hidden relative">
       {/* 1. Authentic Google Mail Top Header */}
       <div className="h-14 px-4 bg-[#f6f8fc] dark:bg-[#111318] border-b border-[#e0e3e7] dark:border-[#2d3139] flex items-center justify-between gap-4 shrink-0">
-        {/* Left: Google Mail Brand Logo & Hamburger */}
+        {/* Left: Google Mail Brand Logo */}
         <div className="flex items-center gap-3 shrink-0">
-          <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer">
-            <Menu className="w-5 h-5 text-[#5f6368] dark:text-[#9aa0a6]" />
-          </button>
           <div className="flex items-center gap-2">
             <img src="/icons/gmail.png" alt="Gmail" className="w-6 h-6 object-contain" />
             <span className="text-xl font-medium tracking-tight text-[#444746] dark:text-white font-sans">
@@ -152,29 +157,16 @@ export const GmailView: React.FC<GmailViewProps> = ({
               placeholder="Search in mail"
               className="w-full bg-transparent text-sm text-[#1f1f1f] dark:text-white placeholder-[#5f6368] dark:placeholder-[#9aa0a6] focus:outline-none"
             />
-            <button className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer">
-              <SlidersHorizontal className="w-4 h-4 text-[#5f6368] dark:text-[#9aa0a6]" />
-            </button>
           </div>
         </div>
 
-        {/* Right: Authentic Google Account Avatar & App Grid */}
+        {/* Right: User Account Badge */}
         <div className="flex items-center gap-2 shrink-0">
-          <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#5f6368] dark:text-[#9aa0a6]">
-            <HelpCircle className="w-5 h-5" />
-          </button>
-          <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#5f6368] dark:text-[#9aa0a6]">
-            <Settings className="w-5 h-5" />
-          </button>
-          <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#5f6368] dark:text-[#9aa0a6]">
-            <Grid className="w-5 h-5" />
-          </button>
-          <div className="w-8 h-8 rounded-full overflow-hidden border border-white/20 shadow-xs cursor-pointer">
-            <img
-              src="https://lh3.googleusercontent.com/a/ACg8ocJfptAReODlgvgFdKo0ZgNiVQhi7btbmGjjNaWMRjFthItgTRec=s96-c"
-              alt="Aditya Nanda"
-              className="w-full h-full object-cover"
-            />
+          <div
+            title={userEmail}
+            className="w-8 h-8 rounded-full bg-[#0b57d0] text-white flex items-center justify-center text-xs font-bold shadow-xs"
+          >
+            {(userEmail?.[0] || "P").toUpperCase()}
           </div>
         </div>
       </div>
@@ -182,7 +174,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
       {/* 2. Main Layout: Left Gmail Sidebar + Mail Stream Canvas */}
       <div className="flex-1 flex overflow-hidden">
         {/* Authentic Gmail Sidebar */}
-        <div className="w-56 p-3 flex flex-col justify-between shrink-0 select-none bg-[#f6f8fc] dark:bg-[#111318]">
+        <div className="w-52 p-3 flex flex-col justify-between shrink-0 bg-[#f6f8fc] dark:bg-[#111318]">
           <div className="space-y-1">
             {/* Authentic Gmail Pill Compose Button */}
             <button
@@ -237,46 +229,12 @@ export const GmailView: React.FC<GmailViewProps> = ({
                 </span>
               )}
             </button>
-
-            <button
-              onClick={() => {
-                setOfficialSelectedEmail(null);
-                setFolder("sent");
-              }}
-              className={`w-full px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
-                folder === "sent"
-                  ? "bg-[#d3e3fd] dark:bg-[#004a77] text-[#041e49] dark:text-[#d3e3fd] font-bold"
-                  : "text-[#444746] dark:text-[#c4c6cf] hover:bg-black/5 dark:hover:bg-white/5"
-              }`}
-            >
-              <Send className="w-4 h-4" />
-              <span>Sent</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setOfficialSelectedEmail(null);
-                setFolder("drafts");
-              }}
-              className={`w-full px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
-                folder === "drafts"
-                  ? "bg-[#d3e3fd] dark:bg-[#004a77] text-[#041e49] dark:text-[#d3e3fd] font-bold"
-                  : "text-[#444746] dark:text-[#c4c6cf] hover:bg-black/5 dark:hover:bg-white/5"
-              }`}
-            >
-              <FileText className="w-4 h-4" />
-              <span>Drafts</span>
-            </button>
           </div>
 
-          {/* Official Storage Box at Sidebar Foot */}
-          <div className="p-3 bg-white/70 dark:bg-[#1a1c22]/70 rounded-2xl border border-[#e0e3e7] dark:border-[#2d3139]">
-            <div className="flex items-center justify-between text-2xs mb-1 font-medium text-[#444746] dark:text-[#c4c6cf]">
-              <span>2.8 GB of 15 GB used</span>
-            </div>
-            <div className="w-full h-1.5 rounded-full bg-[#e0e3e7] dark:bg-[#282a2f] overflow-hidden">
-              <div className="h-full bg-[#0b57d0] dark:bg-[#a8c7fa] rounded-full w-[18%]" />
-            </div>
+          {/* Sync Note */}
+          <div className="p-3 bg-white/70 dark:bg-[#1a1c22]/70 rounded-2xl border border-[#e0e3e7] dark:border-[#2d3139] text-2xs text-[#444746] dark:text-[#c4c6cf]">
+            <span className="font-semibold block text-[#1f1f1f] dark:text-white mb-0.5">Guarded Outbox</span>
+            Compose sends route through PACT HITL clearance before delivery.
           </div>
         </div>
 
@@ -295,19 +253,10 @@ export const GmailView: React.FC<GmailViewProps> = ({
                   >
                     <ChevronLeft className="w-5 h-5" />
                   </button>
-                  <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#444746] dark:text-[#c4c6cf]">
-                    <Archive className="w-4 h-4" />
-                  </button>
-                  <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#444746] dark:text-[#c4c6cf]">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                  <button className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#444746] dark:text-[#c4c6cf]">
-                    <Clock className="w-4 h-4" />
-                  </button>
                 </div>
 
                 <div className="text-xs text-[#747775]">
-                  1 of {emails.length}
+                  {emails.length} loaded
                 </div>
               </div>
 
@@ -346,7 +295,15 @@ export const GmailView: React.FC<GmailViewProps> = ({
                         }`}
                       />
                     </button>
-                    <button className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded-full cursor-pointer">
+                    <button
+                      onClick={() => {
+                        setComposeTo(officialSelectedEmail.sender);
+                        setComposeSubject(`Re: ${officialSelectedEmail.subject}`);
+                        setIsComposing(true);
+                      }}
+                      title="Reply"
+                      className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded-full cursor-pointer"
+                    >
                       <Reply className="w-4 h-4" />
                     </button>
                   </div>
@@ -388,8 +345,8 @@ export const GmailView: React.FC<GmailViewProps> = ({
                     onClick={() => onAskAiAboutEmail?.(officialSelectedEmail)}
                     className="px-4 py-2 rounded-full bg-[#e8f0fe] dark:bg-[#004a77] text-[#0b57d0] dark:text-[#a8c7fa] hover:bg-[#d3e3fd] text-xs font-semibold flex items-center gap-2 cursor-pointer"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Draft AI Reply
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    Draft reply
                   </button>
                 </div>
               </div>
@@ -400,30 +357,20 @@ export const GmailView: React.FC<GmailViewProps> = ({
               {/* Secondary Toolbar */}
               <div className="h-11 px-4 border-b border-[#e0e3e7] dark:border-[#2d3139] flex items-center justify-between shrink-0">
                 <div className="flex items-center gap-3">
-                  <input type="checkbox" className="rounded-xs cursor-pointer accent-[#0b57d0]" />
-                  <button
-                    onClick={onRefresh}
-                    disabled={isRefreshing}
-                    className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#444746] dark:text-[#c4c6cf]"
-                    title="Refresh Inbox"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
-                  </button>
-                  <button className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#444746] dark:text-[#c4c6cf]">
-                    <MoreVertical className="w-3.5 h-3.5" />
-                  </button>
+                  {onRefresh && (
+                    <button
+                      onClick={onRefresh}
+                      disabled={isRefreshing}
+                      className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer text-[#444746] dark:text-[#c4c6cf]"
+                      title="Refresh Inbox"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
+                    </button>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-3 text-xs text-[#747775]">
-                  <span>1–{filteredEmails.length} of {filteredEmails.length}</span>
-                  <div className="flex items-center gap-1">
-                    <button className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer">
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <button className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer">
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
+                <div className="text-xs text-[#747775]">
+                  <span>{filteredEmails.length} message{filteredEmails.length === 1 ? "" : "s"}</span>
                 </div>
               </div>
 
@@ -487,13 +434,8 @@ export const GmailView: React.FC<GmailViewProps> = ({
                           : "bg-[#f2f6fc]/50 dark:bg-[#16181d]/50 text-[#444746] dark:text-[#c4c6cf]"
                       } hover:shadow-xs hover:border-y hover:border-[#e0e3e7] dark:hover:border-[#34373d]`}
                     >
-                      {/* Left: Checkbox, Star, Sender */}
+                      {/* Left: Star, Sender */}
                       <div className="flex items-center gap-3 w-56 shrink-0 min-w-0">
-                        <input
-                          type="checkbox"
-                          onClick={(e) => e.stopPropagation()}
-                          className="rounded-xs cursor-pointer accent-[#0b57d0]"
-                        />
                         <button
                           onClick={(e) => toggleStar(em.id, e)}
                           className="text-[#747775] hover:text-[#f9ab00] transition-colors cursor-pointer shrink-0"
@@ -515,7 +457,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
                         </span>
                       </div>
 
-                      {/* Right: Date and Action Icons */}
+                      {/* Right: Date and Ask AI Action */}
                       <div className="flex items-center gap-3 shrink-0">
                         <span className="text-3xs text-[#747775] dark:text-[#8e9099] group-hover:hidden">
                           {em.receivedAt}
@@ -525,34 +467,12 @@ export const GmailView: React.FC<GmailViewProps> = ({
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              setToastMessage("Archived email.");
-                              setTimeout(() => setToastMessage(null), 2000);
-                            }}
-                            className="p-1 rounded-full hover:bg-black/10 dark:hover:bg-white/10 text-[#444746] dark:text-[#c4c6cf]"
-                            title="Archive"
-                          >
-                            <Archive className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setToastMessage("Deleted email.");
-                              setTimeout(() => setToastMessage(null), 2000);
-                            }}
-                            className="p-1 rounded-full hover:bg-black/10 dark:hover:bg-white/10 text-[#444746] dark:text-[#c4c6cf]"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
                               onAskAiAboutEmail?.(em);
                             }}
                             className="p-1 rounded-full hover:bg-[#0b57d0]/20 text-[#0b57d0] dark:text-[#a8c7fa]"
-                            title="PACT AI Summary"
+                            title="Summarize thread"
                           >
-                            <Sparkles className="w-3.5 h-3.5" />
+                            <MessageSquare className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
@@ -582,18 +502,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
             <div className="flex items-center gap-1">
               <button
                 onClick={() => setIsComposing(false)}
-                className="p-1 hover:bg-black/10 dark:hover:bg-white/10 rounded-full cursor-pointer text-[#747775]"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onClick={() => setIsComposing(false)}
-                className="p-1 hover:bg-black/10 dark:hover:bg-white/10 rounded-full cursor-pointer text-[#747775]"
-              >
-                <Maximize2 className="w-3 h-3" />
-              </button>
-              <button
-                onClick={() => setIsComposing(false)}
+                title="Close"
                 className="p-1 hover:bg-black/10 dark:hover:bg-white/10 rounded-full cursor-pointer text-[#747775]"
               >
                 <X className="w-3.5 h-3.5" />
@@ -612,7 +521,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
                 required
                 value={composeTo}
                 onChange={(e) => setComposeTo(e.target.value)}
-                placeholder="Recipient (e.g. samridhisharma041@gmail.com)"
+                placeholder="Recipient (e.g. colleague@company.com)"
                 className="w-full px-3 py-1.5 rounded-xl border border-[#e0e3e7] dark:border-[#34373d] bg-white dark:bg-[#16181d] text-xs text-[#1f1f1f] dark:text-white focus:outline-none"
               />
             </div>

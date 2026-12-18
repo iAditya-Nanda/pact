@@ -29,8 +29,7 @@ export default function RootLayout({
           dangerouslySetInnerHTML={{
             __html: `try {
               var theme = localStorage.getItem('pact_theme');
-              var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-              if (theme === 'dark' || (!theme && prefersDark)) {
+              if (theme === 'dark') {
                 document.documentElement.classList.add('dark');
               } else {
                 document.documentElement.classList.remove('dark');
@@ -39,7 +38,7 @@ export default function RootLayout({
           }}
         />
       </head>
-      <body className="min-h-full flex flex-col font-sans bg-[#f8fafd] dark:bg-[#111318] text-[#1f1f1f] dark:text-[#e2e2e6] transition-colors">
+      <body className={`${outfit.className} min-h-full flex flex-col font-sans bg-[#f4f7fb] dark:bg-[#0c0d10] text-[#0f172a] dark:text-[#e2e8f0] transition-colors`}>
         <AuthProvider>{children}</AuthProvider>
       </body>
     </html>

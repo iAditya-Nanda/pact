@@ -9,31 +9,31 @@ from agent.db.schema import init_database
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure database tables exist
     init_database(db_manager)
     yield
 
 
 app = FastAPI(
     title="PACT Agent Gateway",
-    description="Local Sovereign Executive Agent API with Durable LangGraph State, HITL Approval Gate, and Real-Time SSE",
-    version="1.0.0",
+    description="Executive Agent API with Durable LangGraph State, HITL Approval Gate, JWT Auth, and Real-Time SSE",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
-# Enable CORS for Next.js frontend (port 3000) and Vite (port 5173)
+# Explicit CORS origin allowlist (never combine '*' with allow_credentials=True)
+_default_origins = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
+allowed_origins = [
+    o.strip()
+    for o in os.getenv("PACT_CORS_ORIGINS", _default_origins).split(",")
+    if o.strip() and o.strip() != "*"
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "*",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
 )
 
 app.include_router(router)

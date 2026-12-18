@@ -93,6 +93,22 @@ async function syncProfileToBackend(profile: UserProfile) {
   }
 }
 
+async function syncGoogleTokenToVault(fbUser: FirebaseUser, accessToken: string) {
+  try {
+    const idToken = await fbUser.getIdToken();
+    await fetch("/api/oauth/google", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ accessToken }),
+    });
+  } catch {
+    // Non-fatal if Python agent gateway is offline during login
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
@@ -187,6 +203,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       const fbUser = result.user;
+      if (token && fbUser) {
+        syncGoogleTokenToVault(fbUser, token);
+      }
       const stored =
         typeof window !== "undefined"
           ? localStorage.getItem("pact_auth_user")
@@ -249,6 +268,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ googleAccessToken: token }),
         });
+        if (result.user) {
+          syncGoogleTokenToVault(result.user, token);
+        }
 
         setUser((prev) => (prev ? { ...prev, googleAccessToken: token } : prev));
         return token;

@@ -56,6 +56,7 @@ class WorkflowEngine:
             self._route_after_policy_gate,
             {
                 "execute": "execute_step",
+                "replan": "plan_workflow",
                 "done": "synthesize_summary",
                 "failed": "synthesize_summary",
             },
@@ -114,17 +115,19 @@ class WorkflowEngine:
         intent = ParsedIntent.model_validate(state["intent"])
         user_id = state.get("user_id", "default_user")
         run_id = state.get("run_id", f"run_{uuid.uuid4().hex[:10]}")
+        replan_reason = state.get("replan_reason")
 
         with tracer.start_span(
             "dag_planning",
             trace_id=run_id,
-            attributes={"intent_category": intent.category.value, "user_id": user_id},
+            attributes={"intent_category": intent.category.value, "user_id": user_id, "replan": bool(replan_reason)},
         ):
             active_prefs = self.pref_repo.list_active(user_id=user_id)
             plan: ExecutionPlan = planner_service.generate_plan(
                 intent=intent,
                 preferences=active_prefs,
                 run_id=run_id,
+                replan_reason=replan_reason,
             )
 
             return {
@@ -134,6 +137,7 @@ class WorkflowEngine:
                 "execution_history": [],
                 "compensating_log": [],
                 "pending_approval": None,
+                "replan_reason": None,
             }
 
     def _node_policy_gate(self, state: AgentState) -> Dict[str, Any]:
@@ -194,6 +198,13 @@ class WorkflowEngine:
             )
             if hard_violations:
                 reason = f"Blocked by user policy: {'; '.join(hard_violations)}"
+                replan_count = int(state.get("replan_count", 0))
+                if replan_count < 1 and llm_router.api_client.is_available:
+                    return {
+                        "status": "REPLANNING",
+                        "replan_count": replan_count + 1,
+                        "replan_reason": reason,
+                    }
                 target_step.status = StepStatus.FAILED
                 target_step.error = reason
                 return {
@@ -480,7 +491,9 @@ class WorkflowEngine:
             return "clarification"
         return "proceed"
 
-    def _route_after_policy_gate(self, state: AgentState) -> Literal["execute", "done", "failed"]:
+    def _route_after_policy_gate(self, state: AgentState) -> Literal["execute", "replan", "done", "failed"]:
+        if state.get("status") == "REPLANNING":
+            return "replan"
         if state.get("status") == "FAILED":
             return "failed"
         if state.get("status") == "COMPLETED":

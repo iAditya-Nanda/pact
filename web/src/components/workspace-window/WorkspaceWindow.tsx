@@ -25,7 +25,9 @@ interface WorkspaceWindowProps {
   onRefreshWorkspace: () => void;
   isRefreshing?: boolean;
   onAskAiAboutEmail?: (email: WorkspaceEmail) => void;
+  onSendViaAgent?: (payload: { to: string; subject: string; body: string }) => void;
   onResolveCalendarConflict?: (event: WorkspaceCalendarEvent) => void;
+  onCreateEventViaAgent?: (event: { title: string; startTime: string; endTime: string }) => void;
   onAddTask?: (task: { title: string; description?: string; dueDate?: string }) => void;
 }
 
@@ -41,7 +43,9 @@ export const WorkspaceWindow: React.FC<WorkspaceWindowProps> = ({
   onRefreshWorkspace,
   isRefreshing = false,
   onAskAiAboutEmail,
+  onSendViaAgent,
   onResolveCalendarConflict,
+  onCreateEventViaAgent,
   onAddTask,
 }) => {
   return (
@@ -175,6 +179,7 @@ export const WorkspaceWindow: React.FC<WorkspaceWindowProps> = ({
               onRefresh={onRefreshWorkspace}
               isRefreshing={isRefreshing}
               onAskAiAboutEmail={onAskAiAboutEmail}
+              onSendViaAgent={onSendViaAgent}
             />
           </div>
         )}
@@ -190,6 +195,7 @@ export const WorkspaceWindow: React.FC<WorkspaceWindowProps> = ({
               onRefresh={onRefreshWorkspace}
               isRefreshing={isRefreshing}
               onResolveConflict={onResolveCalendarConflict}
+              onCreateEventViaAgent={onCreateEventViaAgent}
             />
           </div>
         )}

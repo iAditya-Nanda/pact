@@ -40,8 +40,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const stored = await AsyncStorage.getItem(STORAGE_KEY);
         if (stored) {
           setUser(JSON.parse(stored));
-        } else {
-          // Pre-populate executive profile with com.aditya.pact verified account
+        } else if (process.env.EXPO_PUBLIC_DEMO_MODE === 'true') {
+          // Demo profile only when explicitly enabled via EXPO_PUBLIC_DEMO_MODE=true
           const defaultUser: MobileUserProfile = {
             id: 'cwe8RqilhkSiWE4LL6iSyAiNFHg1',
             email: 'adityananda.dev@gmail.com',

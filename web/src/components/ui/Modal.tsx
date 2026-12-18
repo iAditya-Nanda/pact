@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
 
 export interface ModalProps {
@@ -18,58 +18,90 @@ export const Modal: React.FC<ModalProps> = ({
   children,
   maxWidth = "md",
 }) => {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
+    const dialog = dialogRef.current;
+    if (!dialog) return;
 
     if (isOpen) {
-      document.body.style.overflow = "hidden";
-      window.addEventListener("keydown", handleKeyDown);
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
     }
+  }, [isOpen]);
 
-    return () => {
-      document.body.style.overflow = "unset";
-      window.removeEventListener("keydown", handleKeyDown);
+  // Progressive fallback for light-dismiss where HTMLDialogElement.closedBy is unsupported
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
+
+    let pressedOutside = false;
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        e.clientX < r.left ||
+        e.clientX > r.right ||
+        e.clientY < r.top ||
+        e.clientY > r.bottom
+      );
     };
-  }, [isOpen, onClose]);
 
-  if (!isOpen) return null;
+    const onDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    };
+
+    dialog.addEventListener("pointerdown", onDown);
+    dialog.addEventListener("pointerup", onUp);
+    return () => {
+      dialog.removeEventListener("pointerdown", onDown);
+      dialog.removeEventListener("pointerup", onUp);
+    };
+  }, []);
 
   const maxWidthStyles = {
     sm: "max-w-sm",
     md: "max-w-md",
-    lg: "max-w-lg",
+    lg: "max-w-xl",
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-in fade-in duration-200">
-      <div
-        className="fixed inset-0"
-        aria-hidden="true"
-        onClick={onClose}
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        className={`relative z-10 w-full ${maxWidthStyles[maxWidth]} bg-white dark:bg-[#1d1f24] rounded-2xl border border-[#e0e3e7] dark:border-[#34373d] shadow-xl p-6 transition-all duration-200 transform scale-100 text-[#1f1f1f] dark:text-[#e2e2e6]`}
-      >
-        <div className="flex items-center justify-between pb-3 border-b border-[#e0e3e7]/60 dark:border-[#34373d]">
-          {title ? (
-            <h3 className="text-lg font-semibold text-[#1f1f1f] dark:text-white">{title}</h3>
-          ) : (
-            <div />
-          )}
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-full text-[#444746] dark:text-[#c4c6cf] hover:bg-[#f0f4f9] dark:hover:bg-[#282a2f] hover:text-[#1f1f1f] dark:hover:text-white transition-colors cursor-pointer"
-            aria-label="Close dialog"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-        <div className="pt-4">{children}</div>
+    <dialog
+      ref={dialogRef}
+      {...({ closedby: "any" } as Record<string, string>)}
+      aria-labelledby={title ? titleId : undefined}
+      onClose={() => {
+        if (isOpen) onClose();
+      }}
+      className={`m-auto w-[calc(100%-2rem)] ${maxWidthStyles[maxWidth]} bg-white dark:bg-[#1d1f24] rounded-2xl border border-[#e0e3e7] dark:border-[#34373d] shadow-2xl p-6 text-[#1f1f1f] dark:text-[#e2e2e6] open:animate-in open:fade-in open:duration-150`}
+    >
+      <div className="flex items-center justify-between pb-3 border-b border-[#e0e3e7]/60 dark:border-[#34373d]">
+        {title ? (
+          <h1 id={titleId} className="text-base font-bold text-[#1f1f1f] dark:text-white">
+            {title}
+          </h1>
+        ) : (
+          <div />
+        )}
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1.5 rounded-full text-[#444746] dark:text-[#c4c6cf] hover:bg-[#f0f4f9] dark:hover:bg-[#282a2f] hover:text-[#1f1f1f] dark:hover:text-white transition-colors cursor-pointer"
+          aria-label="Close dialog"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
-    </div>
+      <div className="pt-4 max-h-[75vh] overflow-y-auto">{children}</div>
+    </dialog>
   );
 };

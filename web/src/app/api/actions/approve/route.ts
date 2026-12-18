@@ -56,6 +56,7 @@ export async function POST(request: Request) {
         status: agentData.status,
         finalSummary: agentData.final_summary,
         hitlApproval: agentData.pending_approval || null,
+        executionPlan: agentData.plan || null,
         executionHistory: agentData.execution_history || [],
         compensatingLog: agentData.compensating_log || [],
         message:
@@ -72,9 +73,10 @@ export async function POST(request: Request) {
       message: "Action approved and dispatched to agentic execution engine.",
       result,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
+    const details = error instanceof Error ? error.message : "Unknown error";
     return NextResponse.json(
-      { error: "Failed to approve action", details: error.message },
+      { error: "Failed to approve action", details },
       { status: 500 }
     );
   }

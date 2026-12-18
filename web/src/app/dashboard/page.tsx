@@ -12,49 +12,31 @@ import {
   TasksView,
 } from "@/components/workspace-window";
 import { DashboardSkeleton } from "@/components/dashboard/DashboardSkeleton";
-import { DailyAgendaTimeline } from "@/components/dashboard/DailyAgendaTimeline";
 import {
-  CopilotFeed,
   ChatMessageItem,
   HitlApprovalData,
 } from "@/components/dashboard/CopilotFeed";
-import { ProactiveAlertsCard } from "@/components/dashboard/ProactiveAlertsCard";
+import { PactHubView } from "@/components/dashboard/PactHubView";
 import { PreferencesModal } from "@/components/dashboard/PreferencesModal";
 import { ActivityLogModal } from "@/components/dashboard/ActivityLogModal";
 import { SpotlightTour } from "@/components/spotlight";
 import { WorkspaceData } from "@/lib/workspace-service";
 import {
   Activity,
-  ArrowUp,
   Bell,
   Calendar,
-  Check,
   CheckSquare,
-  Circle,
   HelpCircle,
   Inbox,
   LayoutGrid,
   LogOut,
-  Plus,
-  RefreshCw,
+  Moon,
   Search,
   SlidersHorizontal,
   Sun,
-  Trash2,
-  Moon,
 } from "lucide-react";
 
 const emptySubscribe = () => () => {};
-
-function decodeHtml(value: string): string {
-  return value
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">");
-}
 
 function getIstGreeting(): string {
   const istHour = parseInt(
@@ -297,6 +279,7 @@ export default function DashboardPage() {
             status: data.status || null,
             canRollback: data.status === "COMPLETED" && hasReversibleMutations,
             hitlApproval: data.hitlApproval || null,
+            executionPlan: data.executionPlan || null,
           },
         ]);
 
@@ -370,6 +353,7 @@ export default function DashboardPage() {
               data.status === "COMPLETED" &&
               hasReversibleMutations,
             hitlApproval: data.hitlApproval || null,
+            executionPlan: data.executionPlan || null,
           },
         ]);
         await refreshWorkspace();
@@ -810,261 +794,36 @@ export default function DashboardPage() {
               onRollbackRun={handleRollbackRun}
             />
           ) : (
-            /* PACT Hub: Full-width scaled workspace matching reference layout */
-            <div className="w-full px-7 lg:px-9 py-6 space-y-6">
-              {/* Greeting Heading & Refresh */}
-              <div className="flex items-end justify-between gap-4">
-                <div>
-                  <h1 className="text-3xl font-bold tracking-tight text-[#0f172a] dark:text-[#f8fafc]">
-                    {greeting}, {firstName}.
-                  </h1>
-                  <p className="text-sm text-[#64748b] dark:text-[#94a3b8] mt-1">
-                    Here is your workspace summary for today, {weekdayLabel}.
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={refreshWorkspace}
-                  className="px-3.5 py-2 rounded-xl border border-[#e2e8f0] dark:border-white/[0.1] bg-white dark:bg-[#12151c] hover:bg-[#f8fafc] dark:hover:bg-white/[0.04] text-sm font-medium text-[#475569] dark:text-[#cbd5e1] flex items-center gap-2 cursor-pointer"
-                >
-                  <RefreshCw className={`w-4 h-4 ${isCheckingWorkspace ? "animate-spin" : ""}`} />
-                  <span>Sync workspace</span>
-                </button>
-              </div>
-
-              {/* Schedule Conflict / Proactive Alert Card */}
-              <ProactiveAlertsCard
-                userId={user?.id || "default_user"}
-                variant="banner"
-                getAuthHeaders={getAuthHeaders}
-                onResolveWithAi={(prompt) => executeChatCommand(prompt)}
-              />
-
-              {/* Command & Action Confirmation Card (PACT Hub Hero Panel) */}
-              <section
-                id="tour-executive-panel"
-                aria-label="PACT Hub Command and Approvals"
-                className="rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] p-6 space-y-4"
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-semibold text-[#0f172a] dark:text-[#f8fafc]">
-                      PACT Hub · Commands &amp; Approvals
-                    </h2>
-                    <p className="text-sm text-[#64748b] dark:text-[#94a3b8] mt-0.5">
-                      Issue workspace commands across Gmail, Calendar, and Tasks. Outgoing writes pause here for approval.
-                    </p>
-                  </div>
-
-                  {chatMessages.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setChatMessages([])}
-                      className="text-sm text-[#64748b] hover:text-[#0f172a] dark:hover:text-white flex items-center gap-1.5 cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      <span>Clear</span>
-                    </button>
-                  )}
-                </div>
-
-                {(chatMessages.length > 0 || chatLoading) && (
-                  <div className="max-h-96 overflow-y-auto pr-1">
-                    <CopilotFeed
-                      messages={chatMessages}
-                      isLoading={chatLoading}
-                      onApproveAction={(approval, idx) =>
-                        handleDecisionHitlAction(approval, idx, "APPROVED")
-                      }
-                      onRejectAction={(approval, idx) =>
-                        handleDecisionHitlAction(approval, idx, "REJECTED")
-                      }
-                      onRollbackRun={handleRollbackRun}
-                    />
-                  </div>
-                )}
-
-                <form
-                  id="tour-chat-interface"
-                  onSubmit={handleSendChat}
-                  className="flex items-center gap-2.5 rounded-xl border border-[#e2e8f0] dark:border-white/[0.1] bg-[#f8fafc] dark:bg-[#161920] px-4 py-2.5 focus-within:border-[#2563eb] transition-colors"
-                >
-                  <input
-                    type="text"
-                    aria-label="Command input"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Summarize unread emails, check schedule conflicts, draft a reply, or create a task..."
-                    className="flex-1 bg-transparent text-sm text-[#0f172a] dark:text-[#f8fafc] placeholder:text-[#94a3b8] focus:outline-none"
-                  />
-
-                  <button
-                    type="submit"
-                    disabled={!chatInput.trim() || chatLoading}
-                    aria-label="Run command"
-                    className="px-4 py-2 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-40 text-white text-sm font-medium flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
-                  >
-                    <span>Run</span>
-                    <ArrowUp className="w-4 h-4" />
-                  </button>
-                </form>
-              </section>
-
-              {/* Bottom 2-Column Split Grid: Left (Inbox & Tasks) | Right (Daily Agenda Timeline) */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-                {/* Left Column: Inbox & Tasks */}
-                <section
-                  aria-label="Inbox and Tasks"
-                  className="lg:col-span-6 rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] p-6 flex flex-col justify-between gap-6"
-                >
-                  {/* Emails Subsection */}
-                  <div className="space-y-3.5">
-                    <div className="flex items-center justify-between">
-                      <h2 className="text-base font-semibold text-[#0f172a] dark:text-[#f8fafc]">
-                        Inbox &amp; Tasks
-                      </h2>
-                      <button
-                        type="button"
-                        onClick={() => setActiveAppWindow("gmail")}
-                        className="text-sm font-medium text-[#2563eb] dark:text-[#60a5fa] hover:underline cursor-pointer"
-                      >
-                        Open Inbox
-                      </button>
-                    </div>
-
-                    <div className="text-sm font-medium text-[#64748b] dark:text-[#94a3b8]">
-                      Recent Mail ({fallbackWorkspace.metrics.unreadEmails} unread)
-                    </div>
-
-                    {recentEmails.length > 0 ? (
-                      <div className="space-y-3.5">
-                        {recentEmails.map((em) => (
-                          <div
-                            key={em.id}
-                            className={`pl-3.5 py-1.5 border-l-[3px] flex items-start justify-between gap-3 ${
-                              em.status === "unread"
-                                ? "border-l-[#2563eb]"
-                                : "border-l-emerald-600"
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="text-sm font-semibold text-[#0f172a] dark:text-[#f1f5f9] truncate">
-                                {em.sender} · {decodeHtml(em.subject)}
-                              </div>
-                              <p className="text-xs text-[#64748b] dark:text-[#94a3b8] line-clamp-1 mt-1">
-                                {decodeHtml(em.snippet)}
-                              </p>
-                              <div className="mt-2 flex items-center gap-3">
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveAppWindow("gmail")}
-                                  className="px-3 py-1 rounded-lg border border-[#e2e8f0] dark:border-white/[0.1] bg-[#f8fafc] dark:bg-[#161920] hover:bg-[#f1f5f9] text-xs font-medium text-[#334155] dark:text-[#cbd5e1] cursor-pointer"
-                                >
-                                  Open Email
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    executeChatCommand(
-                                      `Summarize email from ${em.sender} regarding "${em.subject}"`
-                                    )
-                                  }
-                                  className="text-xs font-medium text-[#2563eb] dark:text-[#60a5fa] hover:underline cursor-pointer"
-                                >
-                                  Summarize
-                                </button>
-                              </div>
-                            </div>
-                            <span className="text-xs text-[#94a3b8] shrink-0 tabular-nums">
-                              {em.receivedAt}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="py-4 text-sm text-[#64748b] dark:text-[#94a3b8]">
-                        No emails synced yet.
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Tasks Subsection */}
-                  <div className="pt-5 border-t border-[#f1f5f9] dark:border-white/[0.06] space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-medium text-[#64748b] dark:text-[#94a3b8]">
-                        Tasks ({fallbackWorkspace.metrics.activeTasks} active)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setActiveAppWindow("tasks")}
-                        className="text-sm font-medium text-[#2563eb] dark:text-[#60a5fa] hover:underline cursor-pointer"
-                      >
-                        Open Tasks
-                      </button>
-                    </div>
-
-                    {pendingTasks.length > 0 ? (
-                      <div className="space-y-2.5">
-                        {pendingTasks.map((task) => (
-                          <button
-                            key={task.id}
-                            type="button"
-                            onClick={() => setActiveAppWindow("tasks")}
-                            className="w-full py-2 flex items-center justify-between gap-3 text-left hover:bg-[#f8fafc] dark:hover:bg-white/[0.03] rounded-lg px-2 -mx-2 cursor-pointer"
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <Circle
-                                className={`w-4 h-4 shrink-0 ${
-                                  task.priority === "urgent"
-                                    ? "text-rose-500"
-                                    : "text-[#94a3b8]"
-                                }`}
-                              />
-                              <span className="text-sm font-medium text-[#0f172a] dark:text-[#e2e8f0] truncate">
-                                {task.title}
-                              </span>
-                            </div>
-                            <span className="text-xs text-[#64748b] dark:text-[#94a3b8] shrink-0 tabular-nums">
-                              {task.dueDate || "No due date"}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="py-2 flex items-center justify-between text-sm text-[#64748b] dark:text-[#94a3b8]">
-                        <span className="flex items-center gap-2">
-                          <Check className="w-4 h-4 text-emerald-600" />
-                          All tasks completed
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setActiveAppWindow("tasks")}
-                          className="text-sm font-medium text-[#2563eb] dark:text-[#60a5fa] hover:underline flex items-center gap-1 cursor-pointer"
-                        >
-                          <Plus className="w-4 h-4" />
-                          <span>Add task</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </section>
-
-                {/* Right Column: Daily Agenda Timeline */}
-                <div className="lg:col-span-6 flex flex-col min-h-0">
-                  <DailyAgendaTimeline
-                    events={filteredEvents}
-                    onOpenCalendar={() => setActiveAppWindow("calendar")}
-                    onResolveConflict={(event) =>
-                      executeChatCommand(
-                        `Check conflicts and reschedule "${event.title}" from ${event.startTime} to an open slot.`
-                      )
-                    }
-                    onScheduleClick={() => setActiveAppWindow("calendar")}
-                  />
-                </div>
-              </div>
-            </div>
+            <PactHubView
+              greeting={greeting}
+              firstName={firstName}
+              weekdayLabel={weekdayLabel}
+              userId={user?.id || "default_user"}
+              workspace={fallbackWorkspace}
+              recentEmails={recentEmails}
+              pendingTasks={pendingTasks}
+              filteredEvents={filteredEvents}
+              isCheckingWorkspace={isCheckingWorkspace}
+              onRefreshWorkspace={refreshWorkspace}
+              getAuthHeaders={getAuthHeaders}
+              chatInput={chatInput}
+              onChatInputChange={setChatInput}
+              onSendChat={handleSendChat}
+              chatLoading={chatLoading}
+              chatMessages={chatMessages}
+              onClearChat={() => setChatMessages([])}
+              onExecuteCommand={executeChatCommand}
+              onApproveAction={(approval, idx) =>
+                handleDecisionHitlAction(approval, idx, "APPROVED")
+              }
+              onRejectAction={(approval, idx) =>
+                handleDecisionHitlAction(approval, idx, "REJECTED")
+              }
+              onRollbackRun={handleRollbackRun}
+              onOpenApp={(app) => setActiveAppWindow(app)}
+              onOpenPreferences={() => setIsPreferencesOpen(true)}
+              onOpenAudit={() => setIsAuditOpen(true)}
+            />
           )}
         </main>
       </div>

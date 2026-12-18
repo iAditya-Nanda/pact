@@ -4,11 +4,35 @@ import React, { useState } from "react";
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
+  PauseCircle,
   RotateCcw,
   X,
+  XCircle,
 } from "lucide-react";
+
+export interface PlanStepData {
+  step_id: string;
+  tool_name: string;
+  risk_tier: "TIER_0_SAFE" | "TIER_1_CONSEQUENTIAL" | string;
+  parameters?: Record<string, unknown>;
+  dependencies?: string[];
+  idempotency_key?: string;
+  status: string;
+  error?: string | null;
+}
+
+export interface ExecutionPlanData {
+  plan_id: string;
+  run_id: string;
+  objective: string;
+  steps: PlanStepData[];
+  current_step_index?: number;
+  is_completed?: boolean;
+}
 
 export interface HitlApprovalData {
   approval_id?: string;
@@ -31,6 +55,7 @@ export interface ChatMessageItem {
   reverted?: boolean;
   decisionHandled?: "APPROVED" | "REJECTED" | null;
   hitlApproval?: HitlApprovalData | null;
+  executionPlan?: ExecutionPlanData | null;
 }
 
 interface CopilotFeedProps {
@@ -43,6 +68,20 @@ interface CopilotFeedProps {
   onApproveAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRejectAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRollbackRun?: (runId: string, msgIndex: number) => Promise<void>;
+}
+
+function summarizeStepParams(params?: Record<string, unknown>): string {
+  if (!params) return "";
+  const entries = Object.entries(params)
+    .filter(([, v]) => v !== null && v !== undefined && v !== "")
+    .slice(0, 2);
+  if (entries.length === 0) return "";
+  return entries
+    .map(([k, v]) => {
+      const val = typeof v === "string" ? v : JSON.stringify(v);
+      return `${k}: ${val.length > 36 ? `${val.slice(0, 36)}...` : val}`;
+    })
+    .join(" · ");
 }
 
 export const CopilotFeed: React.FC<CopilotFeedProps> = ({
@@ -70,9 +109,10 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3.5">
       {messages.map((m, idx) => {
         const approval = m.hitlApproval;
+        const plan = m.executionPlan;
         const showPayload = expandedPayloadIdx === idx;
         const isHandled = Boolean(m.decisionHandled);
 
@@ -90,34 +130,121 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
               </div>
             )}
 
-            {/* Horizontal Step & Action Confirmation Block matching Calm Command Center */}
+            {/* Live Multi-Step Execution Plan Table (DAG Planner Output) */}
+            {plan && plan.steps && plan.steps.length > 0 && (
+              <div className="rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[#f1f5f9] dark:border-white/[0.06] bg-[#f8fafc] dark:bg-[#161920] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="font-semibold text-[#0f172a] dark:text-white truncate">
+                    Execution Plan: {plan.objective}
+                  </div>
+                  <div className="font-mono text-[#64748b] dark:text-[#94a3b8] shrink-0">
+                    {plan.steps.filter((s) => s.status === "SUCCESS").length}/
+                    {plan.steps.length} steps · Run {plan.run_id.slice(0, 8)}
+                  </div>
+                </div>
+
+                <div className="divide-y divide-[#f1f5f9] dark:divide-white/[0.06]">
+                  {plan.steps.map((step, sIdx) => {
+                    const paramHint = summarizeStepParams(step.parameters);
+                    const isWrite = step.risk_tier === "TIER_1_CONSEQUENTIAL";
+                    return (
+                      <div
+                        key={step.step_id || sIdx}
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {step.status === "SUCCESS" || step.status === "APPROVED" ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          ) : step.status === "SUSPENDED_APPROVAL" ? (
+                            <PauseCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                          ) : step.status === "FAILED" || step.status === "REJECTED" ? (
+                            <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                          ) : (
+                            <Clock className="w-4 h-4 text-[#94a3b8] shrink-0" />
+                          )}
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[#64748b] dark:text-[#94a3b8] font-medium">
+                                Step {sIdx + 1}
+                              </span>
+                              <code className="font-mono font-semibold text-[#0f172a] dark:text-[#f8fafc]">
+                                {step.tool_name}
+                              </code>
+                              <span className="text-[#64748b] dark:text-[#94a3b8]">
+                                · {isWrite ? "Write (Approval gated)" : "Read-only"}
+                              </span>
+                            </div>
+                            {paramHint && (
+                              <div className="text-[11px] text-[#64748b] dark:text-[#94a3b8] truncate mt-0.5">
+                                {paramHint}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0 text-[11px] font-mono text-[#64748b] dark:text-[#94a3b8]">
+                          {step.idempotency_key && (
+                            <span
+                              title={`Idempotency SHA-256: ${step.idempotency_key}`}
+                              className="hidden sm:inline"
+                            >
+                              key:{step.idempotency_key.slice(0, 8)}
+                            </span>
+                          )}
+                          <span className="font-sans font-medium text-[#0f172a] dark:text-[#cbd5e1]">
+                            {step.status === "SUSPENDED_APPROVAL"
+                              ? "Awaiting Approval"
+                              : step.status === "SUCCESS"
+                              ? "Done"
+                              : step.status}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* SHA-256 Verified Action Confirmation Card */}
             {approval && (
               <div className="p-5 rounded-xl border border-[#e2e8f0] dark:border-white/[0.1] bg-[#f8fafc] dark:bg-[#161920] space-y-3.5 text-left">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 text-sm font-semibold text-[#0f172a] dark:text-white">
                     <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
                     <span>Action Confirmation Required</span>
                     {approval.tool_name && (
-                      <span className="text-xs font-mono font-normal text-[#64748b] dark:text-[#94a3b8]">
+                      <code className="text-xs font-mono font-normal text-[#64748b] dark:text-[#94a3b8]">
                         ({approval.tool_name})
-                      </span>
+                      </code>
                     )}
                   </div>
 
-                  {approval.payload && (
-                    <button
-                      type="button"
-                      onClick={() => setExpandedPayloadIdx(showPayload ? null : idx)}
-                      className="text-xs font-medium text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white flex items-center gap-1 cursor-pointer"
-                    >
-                      <span>{showPayload ? "Hide details" : "Details"}</span>
-                      {showPayload ? (
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  )}
+                  <div className="flex items-center gap-3">
+                    {approval.payload_hash && (
+                      <span
+                        title={`SHA-256 Verification Hash: ${approval.payload_hash}`}
+                        className="text-[11px] font-mono text-[#64748b] dark:text-[#94a3b8]"
+                      >
+                        sha256:{approval.payload_hash.slice(0, 10)}
+                      </span>
+                    )}
+                    {approval.payload && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedPayloadIdx(showPayload ? null : idx)}
+                        className="text-xs font-medium text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>{showPayload ? "Hide details" : "Inspect payload"}</span>
+                        {showPayload ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="p-3.5 rounded-lg bg-white dark:bg-[#12151c] border border-[#e2e8f0] dark:border-white/[0.07] space-y-1.5 text-sm text-[#334155] dark:text-[#cbd5e1]">
@@ -194,9 +321,9 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
                   onClick={() =>
                     runAction(idx, () => onRollbackRun(m.runId as string, idx))
                   }
-                  className="px-3 py-1 rounded-lg border border-[#e2e8f0] dark:border-white/[0.1] bg-white dark:bg-[#161920] hover:bg-[#f8fafc] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg border border-[#e2e8f0] dark:border-white/[0.1] bg-white dark:bg-[#161920] hover:bg-[#f8fafc] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RotateCcw className="w-3 h-3" />
+                  <RotateCcw className="w-3.5 h-3.5" />
                   <span>{busyIdx === idx ? "Undoing..." : "Undo Action"}</span>
                 </button>
               </div>
@@ -204,7 +331,7 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
 
             {m.reverted && (
               <div className="text-xs text-[#64748b] dark:text-[#94a3b8]">
-                Reverted.
+                Reverted via compensating rollback.
               </div>
             )}
           </div>
@@ -212,8 +339,8 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
       })}
 
       {isLoading && (
-        <div role="status" aria-live="polite" className="text-xs text-[#64748b] dark:text-[#94a3b8]">
-          Working on your request...
+        <div role="status" aria-live="polite" className="text-sm text-[#64748b] dark:text-[#94a3b8]">
+          Planning and verifying steps...
         </div>
       )}
     </div>

@@ -24,14 +24,16 @@ export async function GET(request: Request) {
       return NextResponse.json(data, { status: res.status });
     }
 
-    const [tracesRes, metricsRes] = await Promise.all([
+    const [tracesRes, metricsRes, securityRes] = await Promise.all([
       fetch(`${AGENT_BACKEND_URL}/api/telemetry/traces?limit=15`, { headers }),
       fetch(`${AGENT_BACKEND_URL}/api/telemetry/metrics`, { headers }),
+      fetch(`${AGENT_BACKEND_URL}/api/security/events?limit=10`, { headers }),
     ]);
 
     const traces = tracesRes.ok ? await tracesRes.json() : [];
     const metrics = metricsRes.ok ? await metricsRes.json() : null;
-    return NextResponse.json({ traces, metrics });
+    const securityEvents = securityRes.ok ? await securityRes.json() : [];
+    return NextResponse.json({ traces, metrics, securityEvents });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Audit request failed";
     return NextResponse.json({ traces: [], metrics: null, error: message }, { status: 502 });

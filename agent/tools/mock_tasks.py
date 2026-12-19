@@ -120,6 +120,67 @@ class MockTaskAdapter(ITaskService):
         sync_sqlite_to_workspace_json(self.manager)
         return {"task_id": tid, "status": "PENDING", "completed": False}
 
+    def update_task(
+        self,
+        task_id: Optional[str] = None,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        due_date: Optional[str] = None,
+        status: Optional[str] = None,
+        priority: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        with self.manager.get_connection() as conn:
+            existing = self._resolve_task(conn, task_id, kwargs)
+            tid = existing["task_id"]
+            n_title = title if title is not None else existing["title"]
+            n_desc = description if description is not None else existing["description"]
+            n_due = due_date if due_date is not None else existing["due_date"]
+            n_status = status.upper() if status is not None else existing["status"]
+            n_priority = priority.upper() if priority is not None else existing["priority"]
+            conn.execute(
+                """
+                UPDATE mock_tasks
+                SET title = ?, description = ?, due_date = ?, status = ?, priority = ?
+                WHERE task_id = ?;
+                """,
+                (n_title, n_desc, n_due, n_status, n_priority, tid),
+            )
+        sync_sqlite_to_workspace_json(self.manager)
+        return {
+            "task_id": tid,
+            "title": n_title,
+            "description": n_desc,
+            "due_date": n_due,
+            "status": n_status,
+            "priority": n_priority,
+        }
+
+    def delete_task(
+        self,
+        task_id: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        with self.manager.get_connection() as conn:
+            existing = self._resolve_task(conn, task_id, kwargs)
+            tid = existing["task_id"]
+            conn.execute("DELETE FROM mock_tasks WHERE task_id = ?", (tid,))
+        sync_sqlite_to_workspace_json(self.manager)
+        return {
+            "task_id": tid,
+            "title": existing["title"],
+            "status": "DELETED",
+            "compensating_action": {
+                "tool_name": "create_task",
+                "parameters": {
+                    "title": existing["title"],
+                    "description": existing["description"],
+                    "due_date": existing["due_date"],
+                    "priority": existing["priority"],
+                },
+            },
+        }
+
     def _row_to_model(self, row) -> TaskItem:
         return TaskItem(
             task_id=row["task_id"],

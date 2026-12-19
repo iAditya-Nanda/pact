@@ -11,6 +11,7 @@ import {
   MapPin,
   Plus,
   RefreshCw,
+  Trash2,
 } from "lucide-react";
 import { WorkspaceCalendarEvent } from "@/lib/workspace-service";
 import { Modal } from "@/components/ui/Modal";
@@ -40,6 +41,7 @@ interface CalendarViewProps {
   onApproveAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRejectAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRollbackRun?: (runId: string, msgIndex: number) => Promise<void>;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 const WORK_HOURS = [
@@ -92,7 +94,7 @@ function getEventMinutesFromStart(rawTime: string, startHour = 8): number {
   return Math.max(0, (h - startHour) * 60 + mins);
 }
 
-const HOUR_ROW_PX = 58;
+const HOUR_ROW_PX = 76;
 
 function formatEventClock(rawTime: string): string {
   if (!rawTime) return "";
@@ -123,6 +125,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   onApproveAction,
   onRejectAction,
   onRollbackRun,
+  getAuthHeaders,
 }) => {
   const [events, setEvents] = useState<WorkspaceCalendarEvent[]>(initialEvents);
   const [calendarView, setCalendarView] = useState<"day" | "week" | "month">("week");
@@ -136,6 +139,54 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [newEventEndTime, setNewEventEndTime] = useState("4:00 PM");
   const [newEventLocation, setNewEventLocation] = useState("Google Meet");
   const [quickCmd, setQuickCmd] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isDeletingEvent, setIsDeletingEvent] = useState(false);
+  const [isEventDetailsOpen, setIsEventDetailsOpen] = useState(false);
+  const [calendarNotice, setCalendarNotice] = useState<string | null>(null);
+
+  const openEventDetails = (evt: WorkspaceCalendarEvent) => {
+    setSelectedEvent(evt);
+    setConfirmDeleteId(null);
+    setIsEventDetailsOpen(true);
+  };
+
+  const handleDeleteSelectedEvent = async (evt: WorkspaceCalendarEvent) => {
+    setIsDeletingEvent(true);
+    setCalendarNotice(null);
+    const previousEvents = events;
+    setEvents((prev) => prev.filter((item) => item.id !== evt.id));
+    setSelectedEvent(null);
+    setConfirmDeleteId(null);
+    setIsEventDetailsOpen(false);
+
+    try {
+      if (getAuthHeaders) {
+        const headers = await getAuthHeaders();
+        const res = await fetch(
+          `/api/workspace/sync/events/${encodeURIComponent(evt.id)}`,
+          { method: "DELETE", headers }
+        );
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          setEvents(previousEvents);
+          setSelectedEvent(evt);
+          setCalendarNotice(err?.detail || "Could not delete event from Google Calendar.");
+          return;
+        }
+        setCalendarNotice(`Deleted "${evt.title}" from Calendar.`);
+        setTimeout(() => setCalendarNotice(null), 4000);
+        onRefresh?.();
+      } else if (onRunCommand) {
+        await onRunCommand(`Cancel calendar event "${evt.title}"`);
+      }
+    } catch {
+      setEvents(previousEvents);
+      setSelectedEvent(evt);
+      setCalendarNotice("Network error deleting event.");
+    } finally {
+      setIsDeletingEvent(false);
+    }
+  };
 
   React.useEffect(() => {
     const timer = setTimeout(() => {
@@ -456,8 +507,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           (WORK_HOURS.length - 0.75) * HOUR_ROW_PX,
                           (minsFrom8am / 60) * HOUR_ROW_PX + 2
                         );
-                        const heightPx = Math.max(46, durationHours * HOUR_ROW_PX - 6);
+                        const heightPx = Math.max(70, durationHours * HOUR_ROW_PX - 6);
                         const isSelected = selectedEvent?.id === evt.id;
+                        const startLabel = formatEventClock(evt.startTime);
+                        const endLabel = formatEventClock(evt.endTime);
+                        const timeRange = endLabel && endLabel !== startLabel
+                          ? `${startLabel} – ${endLabel}`
+                          : startLabel;
+                        const locationLabel = evt.location || "Online";
 
                         return (
                           <button
@@ -465,13 +522,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedEvent(evt);
+                              openEventDetails(evt);
                             }}
                             style={{
                               top: `${topPx}px`,
                               height: `${heightPx}px`,
                             }}
-                            className={`absolute left-1.5 right-1.5 text-left px-2.5 py-2 rounded-xl border transition-all cursor-pointer overflow-hidden flex flex-col justify-between ${
+                            className={`absolute left-1 right-1 text-left px-2.5 py-2 rounded-xl border transition-all cursor-pointer overflow-hidden flex flex-col justify-between gap-1 ${
                               evt.conflictDetected
                                 ? "border-amber-400 bg-amber-50/95 dark:bg-amber-950/70 shadow-2xs"
                                 : isSelected
@@ -479,22 +536,35 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 : "border-[#e2e8f0] dark:border-white/[0.12] bg-white dark:bg-[#161920] hover:border-[#94a3b8] shadow-2xs"
                             }`}
                           >
-                            <div className="min-w-0">
-                              <div className="text-[11px] font-medium text-[#64748b] dark:text-[#94a3b8] tabular-nums leading-tight">
-                                {formatEventClock(evt.startTime)}
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-[10px] font-medium text-[#64748b] dark:text-[#94a3b8] tabular-nums truncate">
+                                  {timeRange}
+                                </span>
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    evt.conflictDetected ? "bg-amber-500" : "bg-emerald-500"
+                                  }`}
+                                  title={evt.conflictDetected ? "Conflict" : "Confirmed"}
+                                />
                               </div>
-                              <div className="text-xs font-semibold text-[#0f172a] dark:text-[#f8fafc] truncate mt-0.5 leading-snug">
+                              <div className="text-xs font-semibold text-[#0f172a] dark:text-[#f8fafc] line-clamp-2 leading-snug">
                                 {evt.title}
                               </div>
                             </div>
-                            <div
-                              className={`text-[11px] font-medium leading-tight ${
-                                evt.conflictDetected
-                                  ? "text-amber-700 dark:text-amber-400"
-                                  : "text-emerald-700 dark:text-emerald-400"
-                              }`}
-                            >
-                              {evt.conflictDetected ? "Conflict" : "Confirmed"}
+                            <div className="flex items-center justify-between gap-1.5 text-[10px] leading-tight">
+                              <span className="text-[#64748b] dark:text-[#94a3b8] truncate">
+                                {locationLabel}
+                              </span>
+                              <span
+                                className={`font-medium shrink-0 ${
+                                  evt.conflictDetected
+                                    ? "text-amber-700 dark:text-amber-400"
+                                    : "text-emerald-700 dark:text-emerald-400"
+                                }`}
+                              >
+                                {evt.conflictDetected ? "Conflict" : "Confirmed"}
+                              </span>
                             </div>
                           </button>
                         );
@@ -543,7 +613,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             {matched.map((evt) => (
                               <div
                                 key={evt.id}
-                                onClick={() => setSelectedEvent(evt)}
+                                onClick={() => openEventDetails(evt)}
                                 className={`p-3.5 rounded-xl border-l-[3px] border cursor-pointer flex items-center justify-between gap-3 ${
                                   evt.conflictDetected
                                     ? "border-amber-400 border-l-amber-500 bg-amber-50/70 dark:bg-amber-950/30"
@@ -632,7 +702,23 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       {dayEvents.slice(0, 2).map((ev) => (
                         <div
                           key={ev.id}
-                          className="text-[11px] truncate px-1.5 py-0.5 rounded bg-[#eff6ff] dark:bg-[#1e293b] text-[#1d4ed8] dark:text-[#93c5fd]"
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openEventDetails(ev);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.stopPropagation();
+                              openEventDetails(ev);
+                            }
+                          }}
+                          className={`text-[11px] truncate px-1.5 py-0.5 rounded cursor-pointer transition-colors ${
+                            selectedEvent?.id === ev.id
+                              ? "bg-[#2563eb] text-white"
+                              : "bg-[#eff6ff] dark:bg-[#1e293b] text-[#1d4ed8] dark:text-[#93c5fd] hover:bg-[#dbeafe]"
+                          }`}
                         >
                           {ev.title}
                         </div>
@@ -666,6 +752,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 : "No schedule conflicts"}
             </p>
           </div>
+
+          {calendarNotice && (
+            <div className="px-3 py-2 rounded-xl border border-[#2563eb]/25 bg-[#eff6ff] dark:bg-[#1e293b] text-xs font-medium text-[#1d4ed8] dark:text-[#93c5fd]">
+              {calendarNotice}
+            </div>
+          )}
 
           {selectedEvent ? (
             <div className="p-4 rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-[#f8fafc] dark:bg-[#161920] space-y-3">
@@ -716,6 +808,37 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   <span>Propose Alternative Time</span>
                 </button>
               )}
+
+              <div className="pt-2 border-t border-[#e2e8f0] dark:border-white/[0.08] flex items-center justify-between gap-2">
+                {confirmDeleteId === selectedEvent.id ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isDeletingEvent}
+                      onClick={() => void handleDeleteSelectedEvent(selectedEvent)}
+                      className="flex-1 py-1.5 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                    >
+                      {isDeletingEvent ? "Deleting..." : "Confirm Delete"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="py-1.5 px-3 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] hover:bg-white dark:hover:bg-white/[0.05] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(selectedEvent.id)}
+                    className="w-full py-1.5 px-3 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-[#12151c] hover:bg-rose-50 dark:hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Event</span>
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="p-4 rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-[#f8fafc] dark:bg-[#161920] text-sm text-[#64748b] dark:text-[#94a3b8] space-y-2">
@@ -731,6 +854,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           {(chatMessages.length > 0 || chatLoading) && (
             <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
               <CopilotFeed
+                compact
                 messages={chatMessages}
                 isLoading={chatLoading}
                 onApproveAction={onApproveAction}
@@ -860,6 +984,118 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        isOpen={isEventDetailsOpen && Boolean(selectedEvent)}
+        onClose={() => {
+          setIsEventDetailsOpen(false);
+          setConfirmDeleteId(null);
+        }}
+        title="Event Details"
+        maxWidth="md"
+      >
+        {selectedEvent && (
+          <div className="space-y-4 text-left">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-lg font-semibold text-[#0f172a] dark:text-white leading-snug">
+                {selectedEvent.title}
+              </h3>
+              <span
+                className={`text-xs font-semibold shrink-0 pt-1 ${
+                  selectedEvent.conflictDetected
+                    ? "text-amber-700 dark:text-amber-400"
+                    : "text-emerald-700 dark:text-emerald-400"
+                }`}
+              >
+                {selectedEvent.conflictDetected ? "Conflict" : "Confirmed"}
+              </span>
+            </div>
+
+            <div className="p-3.5 rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-[#f8fafc] dark:bg-[#161920] space-y-2 text-sm text-[#334155] dark:text-[#cbd5e1]">
+              <div className="flex items-center gap-2.5">
+                <Clock className="w-4 h-4 text-[#64748b] shrink-0" />
+                <span>
+                  {formatEventClock(selectedEvent.startTime)} –{" "}
+                  {formatEventClock(selectedEvent.endTime)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <MapPin className="w-4 h-4 text-[#64748b] shrink-0" />
+                <span className="truncate">{selectedEvent.location || "Online"}</span>
+              </div>
+            </div>
+
+            {selectedEvent.description && (
+              <div className="space-y-1">
+                <div className="text-xs font-semibold uppercase tracking-wider text-[#64748b] dark:text-[#94a3b8]">
+                  Details
+                </div>
+                <p className="text-sm text-[#475569] dark:text-[#cbd5e1] leading-relaxed whitespace-pre-wrap">
+                  {selectedEvent.description}
+                </p>
+              </div>
+            )}
+
+            {selectedEvent.conflictDetected && onResolveConflict && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedEvent;
+                  setIsEventDetailsOpen(false);
+                  onResolveConflict(target);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-sm font-medium flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <AlertTriangle className="w-4 h-4" />
+                <span>Propose Alternative Time</span>
+              </button>
+            )}
+
+            <div className="pt-3 border-t border-[#e2e8f0] dark:border-white/[0.08] flex items-center justify-between gap-2.5">
+              {confirmDeleteId === selectedEvent.id ? (
+                <div className="flex items-center gap-2 w-full">
+                  <button
+                    type="button"
+                    disabled={isDeletingEvent}
+                    onClick={() => void handleDeleteSelectedEvent(selectedEvent)}
+                    className="flex-1 py-2 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-medium cursor-pointer"
+                  >
+                    {isDeletingEvent ? "Deleting..." : "Confirm Delete"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(null)}
+                    className="py-2 px-4 rounded-xl border border-[#cbd5e1] dark:border-white/[0.15] text-sm font-medium text-[#475569] dark:text-[#cbd5e1] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(selectedEvent.id)}
+                    className="py-2 px-4 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-[#12151c] hover:bg-rose-50 dark:hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-sm font-medium flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Delete Event</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEventDetailsOpen(false);
+                      setConfirmDeleteId(null);
+                    }}
+                    className="py-2 px-4 rounded-xl border border-[#e2e8f0] dark:border-white/[0.12] text-sm font-medium text-[#475569] dark:text-[#cbd5e1] cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

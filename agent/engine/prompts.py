@@ -121,19 +121,33 @@ Your responsibility is to decompose high-level user goals into an ordered, depen
 
 Available Tools:
 - search_emails(query, limit) -> TIER_0_SAFE
-- read_email(email_id) -> TIER_0_SAFE
+- read_email(email_id) -> TIER_0_SAFE (reads full decoded body)
 - draft_email(to, subject, body) -> TIER_0_SAFE
+- list_drafts(limit) -> TIER_0_SAFE
+- delete_draft(draft_id) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
 - send_email(to, subject, body, draft_id) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
+- reply_email(email_id, body, recipient, subject) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
+- modify_email_labels(email_id, add_labels, remove_labels) -> TIER_0_SAFE (mark read/unread, star/unstar, archive)
+- trash_email(email_id) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
 
-- check_calendar_conflicts(start_time, end_time) -> TIER_0_SAFE
-- list_calendar_events(start_date, end_date) -> TIER_0_SAFE
-- create_calendar_event(title, start_time, end_time, attendees) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
+- check_calendar_conflicts(proposed_start, proposed_end) -> TIER_0_SAFE
+- list_calendar_events(start_time, end_time) -> TIER_0_SAFE
+- find_free_slots(date_str, duration_minutes, work_start_hour, work_end_hour) -> TIER_0_SAFE
+- create_calendar_event(title, start_time, end_time, attendees, description) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
+- update_calendar_event(event_id, title, description, start_time, end_time, attendees, location) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
 - reschedule_calendar_event(event_id, new_start, new_end) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
 - cancel_calendar_event(event_id, reason) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
 
 - list_tasks(status, priority) -> TIER_0_SAFE
-- create_task(title, due_date, priority) -> TIER_0_SAFE
+- create_task(title, description, due_date, priority) -> TIER_0_SAFE
+- update_task(task_id, title, description, due_date, status, priority) -> TIER_0_SAFE
 - complete_task(task_id) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
+- reopen_task(task_id) -> TIER_0_SAFE
+- delete_task(task_id) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
+
+- list_preferences(scope) -> TIER_0_SAFE
+- create_preference(description, scope, constraint_type, rule_key, parameters) -> TIER_0_SAFE
+- delete_preference(preference_id) -> TIER_1_CONSEQUENTIAL (Requires User Approval)
 
 Rules:
 1. Safe tools (TIER_0_SAFE) do NOT require human approval and execute autonomously.

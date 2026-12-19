@@ -128,7 +128,15 @@ function detectNavigationIntent(message: string): TabNavigationResult {
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { message, mode, activeApp, userId = "default_user", clientRequestId } = body;
+    const {
+      message,
+      mode,
+      activeApp,
+      timezone,
+      userId = "default_user",
+      clientRequestId,
+      conversationHistory = [],
+    } = body;
 
     if (!message || typeof message !== "string") {
       return NextResponse.json(
@@ -150,16 +158,35 @@ export async function POST(request: Request) {
     let runStatus: string | null = null;
     let backendUsed = false;
 
-    // Attempt delegating to Python FastAPI LangGraph Gateway
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000);
+    let timedOut = false;
+    let backendStatus: number | null = null;
+    let backendDetail: string | null = null;
 
+    // Attempt delegating to Python FastAPI LangGraph Gateway
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 90000);
+    try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       const authHeader = request.headers.get("authorization");
       if (authHeader) {
         headers["Authorization"] = authHeader;
       }
+
+      const safeHistory = Array.isArray(conversationHistory)
+        ? conversationHistory
+            .slice(-8)
+            .filter(
+              (t: unknown): t is { role: string; content: string } =>
+                Boolean(t && typeof t === "object" && "content" in t)
+            )
+            .map((t) => ({
+              role: String(t.role || "user"),
+              content: String(t.content || "").slice(0, 600),
+            }))
+        : [];
 
       const agentRes = await fetch(`${AGENT_BACKEND_URL}/api/chat`, {
         method: "POST",
@@ -168,11 +195,14 @@ export async function POST(request: Request) {
           instruction: message,
           user_id: userId,
           client_request_id: clientRequestId || undefined,
+          conversation_history: safeHistory,
+          timezone: typeof timezone === "string" && timezone ? timezone : undefined,
+          active_app: typeof activeApp === "string" && activeApp ? activeApp : undefined,
         }),
         signal: controller.signal,
       });
 
-      clearTimeout(timeoutId);
+      backendStatus = agentRes.status;
 
       if (agentRes.ok) {
         const agentData = await agentRes.json();
@@ -198,13 +228,23 @@ export async function POST(request: Request) {
             ? `${nav.navigationReply} ${agentData.final_summary}`
             : agentData.final_summary;
         }
+      } else {
+        const errBody = await agentRes.json().catch(() => ({}));
+        backendDetail = errBody?.detail || `HTTP ${agentRes.status}`;
       }
     } catch {
       backendUsed = false;
+    } finally {
+      clearTimeout(timeoutId);
     }
 
     if (!responseText) {
-      if (!backendUsed) {
+      if (timedOut) {
+        responseText =
+          "The planning model timed out after 90 seconds while processing this request (the backend is online, just waiting on a slow LLM response). Please retry.";
+      } else if (backendStatus && backendStatus >= 400) {
+        responseText = `Agent backend returned an error (${backendStatus}): ${backendDetail || "Please retry."}`;
+      } else if (!backendUsed) {
         responseText =
           "The PACT Python Agent engine (http://127.0.0.1:8000) is currently offline or unreachable. Please verify that the agent server is running.";
       } else {

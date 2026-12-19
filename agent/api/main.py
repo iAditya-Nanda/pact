@@ -1,16 +1,28 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from agent.api.events import event_broadcaster
 from agent.api.routes import router
+from agent.api.workspace_sync import ws_router
 from agent.db.connection import db_manager
 from agent.db.schema import init_database
+from agent.proactive.scheduler import proactive_scheduler
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    event_broadcaster.set_loop(asyncio.get_running_loop())
     init_database(db_manager)
-    yield
+    auto_scan = os.getenv("PACT_AUTO_SCAN_ENABLED", "true").lower() in {"1", "true", "yes"}
+    if auto_scan:
+        interval_sec = int(os.getenv("PACT_AUTO_SCAN_INTERVAL_SEC", "120"))
+        proactive_scheduler.start(interval_seconds=interval_sec)
+    try:
+        yield
+    finally:
+        proactive_scheduler.stop()
 
 
 app = FastAPI(
@@ -32,11 +44,12 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
 )
 
 app.include_router(router)
+app.include_router(ws_router)
 
 
 @app.get("/")

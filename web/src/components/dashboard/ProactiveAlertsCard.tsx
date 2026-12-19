@@ -8,6 +8,7 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import { usePactEvents } from "@/lib/usePactEvents";
 
 export interface ProactiveAlertItem {
   alert_id: string;
@@ -15,7 +16,15 @@ export interface ProactiveAlertItem {
   severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | string;
   title: string;
   description: string;
+  detected_entities?: {
+    companion_task?: { title?: string; due_date?: string | null };
+    [key: string]: unknown;
+  };
   proposed_resolution?: string | null;
+  proposed_action?: {
+    tool_name?: string;
+    parameters?: Record<string, unknown>;
+  } | null;
   status: string;
 }
 
@@ -36,6 +45,8 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [companionTaskToggles, setCompanionTaskToggles] = useState<Record<string, boolean>>({});
+  const [taskNotice, setTaskNotice] = useState<string | null>(null);
 
   const loadAlerts = useCallback(async () => {
     setIsLoading(true);
@@ -60,6 +71,15 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
     }, 0);
     return () => clearTimeout(timer);
   }, [loadAlerts]);
+
+  usePactEvents({
+    getAuthHeaders,
+    onEvent: (evt) => {
+      if (evt.event === "proactive_alert") {
+        void loadAlerts();
+      }
+    },
+  });
 
   const handleScanNow = async () => {
     setIsScanning(true);
@@ -110,13 +130,97 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
     }
   };
 
+  const actionLabelFor = (alert: ProactiveAlertItem): string => {
+    switch (alert.alert_type) {
+      case "EMAIL_MEETING_REQUEST":
+        return "Schedule on Calendar";
+      case "EMAIL_ACTION_ITEM":
+        return "Create Task";
+      case "UNANSWERED_URGENT_EMAIL":
+        return "Review Reply";
+      default:
+        return "Prepare Resolution";
+    }
+  };
+
+  const shouldCreateCompanionTask = (alert: ProactiveAlertItem): boolean => {
+    if (alert.alert_id in companionTaskToggles) {
+      return companionTaskToggles[alert.alert_id];
+    }
+    return Boolean(alert.detected_entities?.companion_task?.title);
+  };
+
+  const handlePrimaryAlertAction = async (alert: ProactiveAlertItem) => {
+    if (alert.alert_type === "EMAIL_MEETING_REQUEST" && shouldCreateCompanionTask(alert)) {
+      const taskTitle =
+        alert.detected_entities?.companion_task?.title ||
+        String(alert.proposed_action?.parameters?.title || alert.title).replace(
+          /^Meeting Request:\s*/i,
+          ""
+        );
+      const taskDue =
+        alert.detected_entities?.companion_task?.due_date ||
+        (alert.proposed_action?.parameters?.start_time
+          ? String(alert.proposed_action.parameters.start_time)
+          : undefined);
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch("/api/workspace/sync/tasks", {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: taskTitle,
+            description: alert.description,
+            due_date: taskDue,
+            priority: "HIGH",
+            category: "Follow-up",
+            column_status: "pending",
+          }),
+        });
+        if (res.ok) {
+          setTaskNotice(`Added companion task "${taskTitle}" to Tasks.`);
+          setTimeout(() => setTaskNotice(null), 5000);
+        }
+      } catch {
+        // Non-fatal: still proceed with scheduling
+      }
+    }
+    onResolveWithAi(buildCommandForAlert(alert));
+  };
+
+  const buildCommandForAlert = (alert: ProactiveAlertItem): string => {
+    const params = alert.proposed_action?.parameters;
+    if (alert.alert_type === "EMAIL_MEETING_REQUEST" && params) {
+      const title = String(params.title || alert.title);
+      const start = params.start_time ? ` from ${String(params.start_time)}` : "";
+      const end = params.end_time ? ` to ${String(params.end_time)}` : "";
+      const attendees =
+        Array.isArray(params.attendees) && params.attendees.length > 0
+          ? ` with ${params.attendees.map(String).join(", ")}`
+          : "";
+      return `Schedule calendar event "${title}"${start}${end}${attendees}`;
+    }
+    if (alert.alert_type === "EMAIL_ACTION_ITEM" && params) {
+      const title = String(params.title || alert.title);
+      const due = params.due_date ? ` due ${String(params.due_date)}` : "";
+      return `Create a task: "${title}"${due}`;
+    }
+    if (alert.alert_type === "UNANSWERED_URGENT_EMAIL" && params) {
+      const to = String(params.recipient || "");
+      const subj = String(params.subject || alert.title);
+      const body = String(params.body || "");
+      return `Draft reply to ${to} with subject "${subj}"${body ? ` and body "${body}"` : ""}`;
+    }
+    return `${alert.proposed_resolution} (Context: ${alert.title})`;
+  };
+
   if (variant === "banner") {
     if (!isLoading && !error && alerts.length === 0) {
       return (
         <div className="flex items-center justify-between gap-4 px-5 py-3.5 rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] text-sm">
           <div className="flex items-center gap-2.5 text-[#475569] dark:text-[#94a3b8]">
             <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <span>No scheduling conflicts or urgent blockers detected.</span>
+            <span>No scheduling conflicts or pending email actions detected.</span>
           </div>
           <button
             type="button"
@@ -125,7 +229,7 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
             className="text-sm font-medium text-[#2563eb] dark:text-[#60a5fa] hover:underline flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? "animate-spin" : ""}`} />
-            <span>{isScanning ? "Checking..." : "Check schedule"}</span>
+            <span>{isScanning ? "Scanning..." : "Scan inbox & schedule"}</span>
           </button>
         </div>
       );
@@ -133,7 +237,7 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
 
     return (
       <section
-        aria-label="Schedule Alerts"
+        aria-label="Proactive Alerts"
         className="rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] p-6 space-y-4"
       >
         <div className="flex items-center justify-between gap-3">
@@ -141,8 +245,8 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               {alerts.length > 0
-                ? `${alerts.length} Schedule Alert${alerts.length > 1 ? "s" : ""}`
-                : error || "Checking schedule"}
+                ? `${alerts.length} Proactive Action${alerts.length > 1 ? "s" : ""} Ready`
+                : error || "Scanning inbox & schedule"}
             </span>
           </div>
           <button
@@ -152,15 +256,26 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
             className="text-sm font-medium text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? "animate-spin" : ""}`} />
-            <span>{isScanning ? "Checking..." : "Recheck"}</span>
+            <span>{isScanning ? "Scanning..." : "Rescan"}</span>
           </button>
         </div>
 
         {error && (
           <div className="text-sm text-rose-600 dark:text-rose-400">{error}</div>
         )}
+        {taskNotice && (
+          <div className="text-sm font-medium text-emerald-700 dark:text-emerald-400">{taskNotice}</div>
+        )}
 
-        {alerts.slice(0, 3).map((alert) => (
+        {alerts.slice(0, 3).map((alert) => {
+          const isMeetingAlert = alert.alert_type === "EMAIL_MEETING_REQUEST";
+          const companionLabel =
+            alert.detected_entities?.companion_task?.title ||
+            String(alert.proposed_action?.parameters?.title || alert.title).replace(
+              /^Meeting Request:\s*/i,
+              ""
+            );
+          return (
           <div key={alert.alert_id} className="space-y-3.5 pt-2 border-t border-[#f1f5f9] dark:border-white/[0.06] first:border-t-0 first:pt-0">
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -184,18 +299,36 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
               </div>
             )}
 
+            {isMeetingAlert && (
+              <label className="inline-flex items-center gap-2 text-xs text-[#475569] dark:text-[#cbd5e1] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={shouldCreateCompanionTask(alert)}
+                  onChange={(e) =>
+                    setCompanionTaskToggles((prev) => ({
+                      ...prev,
+                      [alert.alert_id]: e.target.checked,
+                    }))
+                  }
+                  className="accent-[#2563eb] rounded"
+                />
+                <span>
+                  Also create follow-up task in Tasks:{" "}
+                  <span className="font-medium text-[#0f172a] dark:text-white">
+                    {companionLabel}
+                  </span>
+                </span>
+              </label>
+            )}
+
             <div className="flex items-center gap-3">
               {alert.proposed_resolution && (
                 <button
                   type="button"
-                  onClick={() =>
-                    onResolveWithAi(
-                      `${alert.proposed_resolution} (Context: ${alert.title})`
-                    )
-                  }
+                  onClick={() => void handlePrimaryAlertAction(alert)}
                   className="px-4 py-2 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-sm font-medium flex items-center gap-2 cursor-pointer transition-colors"
                 >
-                  <span>Prepare Resolution</span>
+                  <span>{actionLabelFor(alert)}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               )}
@@ -208,7 +341,8 @@ export const ProactiveAlertsCard: React.FC<ProactiveAlertsCardProps> = ({
               </button>
             </div>
           </div>
-        ))}
+          );
+        })}
       </section>
     );
   }

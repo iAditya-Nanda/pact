@@ -22,6 +22,26 @@ import {
   ChatMessageItem,
   HitlApprovalData,
 } from "@/components/dashboard/CopilotFeed";
+import { usePactEvents } from "@/lib/usePactEvents";
+
+interface ServerPendingItem {
+  kind: "hitl_run" | "proactive_alert";
+  id: string;
+  run_id?: string;
+  tool_name?: string;
+  summary?: string;
+  payload_hash?: string;
+  payload?: Record<string, unknown>;
+  is_reversible?: boolean;
+  policy_warnings?: string[];
+  alert_id?: string;
+  alert_type?: string;
+  severity?: string;
+  title?: string;
+  description?: string;
+  proposed_resolution?: string | null;
+  proposed_action?: { tool_name?: string; parameters?: Record<string, unknown> } | null;
+}
 
 interface TasksViewProps {
   tasks: WorkspaceTask[];
@@ -38,6 +58,7 @@ interface TasksViewProps {
   onApproveAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRejectAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRollbackRun?: (runId: string, msgIndex: number) => Promise<void>;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 export const TasksView: React.FC<TasksViewProps> = ({
@@ -52,6 +73,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
   onApproveAction,
   onRejectAction,
   onRollbackRun,
+  getAuthHeaders,
 }) => {
   const defaultAssignee = useMemo(() => {
     const raw = (userEmail || "").split("@")[0];
@@ -82,33 +104,90 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const [formNotes, setFormNotes] = useState("");
 
   const [quickCmd, setQuickCmd] = useState("");
+  const [serverPending, setServerPending] = useState<ServerPendingItem[]>([]);
+
+  const loadServerPending = React.useCallback(async () => {
+    if (!getAuthHeaders) return;
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch("/api/actions/pending", { headers });
+      if (res.ok) {
+        const data = await res.json();
+        setServerPending(Array.isArray(data) ? data : []);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [getAuthHeaders]);
 
   React.useEffect(() => {
-    const timer = setTimeout(() => {
+    const t = setTimeout(() => {
+      void loadServerPending();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [loadServerPending]);
+
+  usePactEvents({
+    getAuthHeaders: getAuthHeaders || (async () => ({})),
+    enabled: Boolean(getAuthHeaders),
+    onEvent: (evt) => {
+      if (evt.event === "proactive_alert" || evt.event === "audit_update") {
+        void loadServerPending();
+      }
+    },
+  });
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const syncWithBackendMetadata = async () => {
+      let metaMap: Record<string, { column_status?: string; category?: string; assignee?: string; priority?: string }> = {};
+      if (getAuthHeaders) {
+        try {
+          const headers = await getAuthHeaders();
+          const res = await fetch("/api/workspace/sync/tasks/metadata", { headers });
+          if (res.ok) {
+            metaMap = (await res.json()) || {};
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+      if (cancelled) return;
       setTasks((prev) => {
         const localMap = new Map(prev.map((t) => [t.id, t]));
         const merged = initialTasks.map((incoming) => {
+          const meta = metaMap[incoming.id];
           const existing = localMap.get(incoming.id);
-          return existing
-            ? {
-                ...incoming,
-                status: existing.status,
-                category: existing.category || incoming.category,
-                assignee: existing.assignee || incoming.assignee,
-                priority: existing.priority || incoming.priority,
-                dueDate: existing.dueDate || incoming.dueDate,
-                description: existing.description ?? incoming.description,
-              }
-            : incoming;
+          const resolvedStatus =
+            incoming.status === "completed"
+              ? "completed"
+              : ((meta?.column_status as WorkspaceTask["status"]) ||
+                  existing?.status ||
+                  incoming.status);
+          return {
+            ...incoming,
+            status: resolvedStatus,
+            category: meta?.category || existing?.category || incoming.category,
+            assignee: meta?.assignee || existing?.assignee || incoming.assignee,
+            priority: ((meta?.priority as WorkspaceTask["priority"]) || existing?.priority || incoming.priority),
+            dueDate: existing?.dueDate || incoming.dueDate,
+            description: existing?.description ?? incoming.description,
+          };
         });
         const localOnly = prev.filter(
           (t) => t.id.startsWith("tsk_user_") && !initialTasks.some((inc) => inc.id === t.id)
         );
         return [...localOnly, ...merged];
       });
+    };
+    const timer = setTimeout(() => {
+      void syncWithBackendMetadata();
     }, 0);
-    return () => clearTimeout(timer);
-  }, [initialTasks]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [initialTasks, getAuthHeaders]);
 
   const pendingApprovals = useMemo(
     () =>
@@ -124,6 +203,76 @@ export const TasksView: React.FC<TasksViewProps> = ({
         ),
     [chatMessages]
   );
+
+  // Merge backend-persisted HITL runs (deduped against live chatMessages) + unresolved proactive alerts
+  const chatRunIds = useMemo(
+    () => new Set(pendingApprovals.map((p) => p.msg.hitlApproval.run_id).filter(Boolean)),
+    [pendingApprovals]
+  );
+  const externalPendingItems = useMemo(
+    () =>
+      serverPending.filter((item) => {
+        if (item.kind === "hitl_run" && item.run_id && chatRunIds.has(item.run_id)) {
+          return false;
+        }
+        return true;
+      }),
+    [serverPending, chatRunIds]
+  );
+  const totalPendingApprovals = pendingApprovals.length + externalPendingItems.length;
+
+  const handleDismissPendingAlert = async (alertId: string) => {
+    setServerPending((prev) => prev.filter((item) => item.alert_id !== alertId && item.id !== alertId));
+    if (!getAuthHeaders) return;
+    try {
+      const headers = await getAuthHeaders();
+      await fetch("/api/alerts", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "dismiss", alertId }),
+      });
+    } catch {
+      void loadServerPending();
+    }
+  };
+
+  const handleServerHitlDecision = async (item: ServerPendingItem, decision: "APPROVED" | "REJECTED") => {
+    if (!item.run_id || !getAuthHeaders) return;
+    setServerPending((prev) => prev.filter((p) => p.id !== item.id));
+    try {
+      const headers = await getAuthHeaders();
+      await fetch("/api/actions/approve", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          run_id: item.run_id,
+          decision,
+          payload_hash: item.payload_hash,
+        }),
+      });
+      onRefresh?.();
+      void loadServerPending();
+    } catch {
+      void loadServerPending();
+    }
+  };
+
+  const triggerAlertPrompt = (item: ServerPendingItem) => {
+    if (!onRunCommand) return;
+    const params = item.proposed_action?.parameters;
+    if (item.alert_type === "EMAIL_MEETING_REQUEST" && params) {
+      const title = String(params.title || item.title || "Meeting");
+      const start = params.start_time ? ` from ${String(params.start_time)}` : "";
+      const end = params.end_time ? ` to ${String(params.end_time)}` : "";
+      void onRunCommand(`Schedule calendar event "${title}"${start}${end}`);
+      return;
+    }
+    if (item.alert_type === "EMAIL_ACTION_ITEM" && params) {
+      void onRunCommand(`Create a task: "${String(params.title || item.title)}"`);
+      return;
+    }
+    void onRunCommand(`${item.proposed_resolution || item.title} (Context: ${item.title})`);
+  };
 
   const filteredTasks = useMemo(
     () =>
@@ -171,33 +320,50 @@ export const TasksView: React.FC<TasksViewProps> = ({
     setIsModalOpen(true);
   };
 
-  const handleSaveTask = (e: React.FormEvent) => {
+  const handleSaveTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formTitle.trim()) return;
 
     if (editingTaskId) {
+      const updatedFields = {
+        title: formTitle.trim(),
+        category: formCategory.trim() || "Operations",
+        priority: formPriority,
+        status: formStatus,
+        assignee: formAssignee.trim() || defaultAssignee,
+        dueDate: formDue.trim() || "Today, 5:00 PM",
+        description: formNotes.trim() || undefined,
+      };
       setTasks((prev) =>
-        prev.map((t) =>
-          t.id === editingTaskId
-            ? {
-                ...t,
-                title: formTitle.trim(),
-                category: formCategory.trim() || "Operations",
-                priority: formPriority,
-                status: formStatus,
-                assignee: formAssignee.trim() || defaultAssignee,
-                dueDate: formDue.trim() || "Today, 5:00 PM",
-                description: formNotes.trim() || undefined,
-              }
-            : t
-        )
+        prev.map((t) => (t.id === editingTaskId ? { ...t, ...updatedFields } : t))
       );
       setIsModalOpen(false);
+      if (getAuthHeaders) {
+        try {
+          const headers = await getAuthHeaders();
+          await fetch(`/api/workspace/sync/tasks/${encodeURIComponent(editingTaskId)}`, {
+            method: "PATCH",
+            headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              title: updatedFields.title,
+              category: updatedFields.category,
+              priority: updatedFields.priority,
+              status: updatedFields.status,
+              assignee: updatedFields.assignee,
+              description: updatedFields.description,
+            }),
+          });
+          onRefresh?.();
+        } catch {
+          // Keep optimistic UI state
+        }
+      }
       return;
     }
 
+    const tempId = `tsk_user_${Date.now()}`;
     const newTask: WorkspaceTask = {
-      id: `tsk_user_${Date.now()}`,
+      id: tempId,
       title: formTitle.trim(),
       category: formCategory.trim() || "Operations",
       description: formNotes.trim() || undefined,
@@ -211,6 +377,38 @@ export const TasksView: React.FC<TasksViewProps> = ({
 
     setTasks((prev) => [newTask, ...prev]);
     setSelectedTaskId(newTask.id);
+    setIsModalOpen(false);
+
+    if (getAuthHeaders) {
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch("/api/workspace/sync/tasks", {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: newTask.title,
+            description: newTask.description,
+            priority: newTask.priority.toUpperCase(),
+            category: newTask.category,
+            assignee: newTask.assignee,
+            column_status: newTask.status,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const realId = data?.task?.task_id;
+          if (realId) {
+            setTasks((prev) => prev.map((t) => (t.id === tempId ? { ...t, id: realId } : t)));
+            setSelectedTaskId(realId);
+          }
+          onRefresh?.();
+          return;
+        }
+      } catch {
+        // Fallback to agent command if direct sync endpoint unreachable
+      }
+    }
+
     if (onAddTask) {
       onAddTask({
         title: newTask.title,
@@ -218,10 +416,9 @@ export const TasksView: React.FC<TasksViewProps> = ({
         dueDate: newTask.dueDate,
       });
     }
-    setIsModalOpen(false);
   };
 
-  const updateTaskStatus = (
+  const updateTaskStatus = async (
     taskId: string,
     nextStatus: WorkspaceTask["status"],
     e?: React.MouseEvent
@@ -230,11 +427,36 @@ export const TasksView: React.FC<TasksViewProps> = ({
     setTasks((prev) =>
       prev.map((t) => (t.id === taskId ? { ...t, status: nextStatus } : t))
     );
+    if (getAuthHeaders) {
+      try {
+        const headers = await getAuthHeaders();
+        await fetch(`/api/workspace/sync/tasks/${encodeURIComponent(taskId)}`, {
+          method: "PATCH",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ status: nextStatus }),
+        });
+        if (nextStatus === "completed") onRefresh?.();
+      } catch {
+        // Keep optimistic UI state
+      }
+    }
   };
 
-  const handleDeleteTask = (taskId: string, e: React.MouseEvent) => {
+  const handleDeleteTask = async (taskId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
+    if (getAuthHeaders) {
+      try {
+        const headers = await getAuthHeaders();
+        await fetch(`/api/workspace/sync/tasks/${encodeURIComponent(taskId)}`, {
+          method: "DELETE",
+          headers,
+        });
+        onRefresh?.();
+      } catch {
+        // Keep optimistic UI state
+      }
+    }
   };
 
   // Native HTML5 Drag & Drop Handlers
@@ -506,7 +728,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
               : "border-transparent text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white"
           }`}
         >
-          Awaiting Approval ({pendingApprovals.length})
+          Awaiting Approval ({totalPendingApprovals})
         </button>
 
         <button
@@ -608,60 +830,128 @@ export const TasksView: React.FC<TasksViewProps> = ({
                   </div>
                 </div>
 
-                {/* Column 3: AWAITING APPROVAL */}
+                {/* Column 3: AWAITING APPROVAL (Unified across Tasks, Calendar, Gmail & Alerts) */}
                 <div className="rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white/70 dark:bg-[#12151c] flex flex-col min-h-[280px]">
                   <div className="px-4 py-3 border-b border-[#e2e8f0] dark:border-white/[0.08] bg-[#fffbeb] dark:bg-amber-950/30 rounded-t-2xl flex items-center justify-between">
                     <span className="text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-                      Awaiting Approval ({pendingApprovals.length})
+                      Awaiting Approval ({totalPendingApprovals})
                     </span>
                   </div>
 
                   <div className="p-3 space-y-3 flex-1 overflow-y-auto">
-                    {pendingApprovals.length > 0 ? (
-                      pendingApprovals.map(({ msg, msgIndex }) => {
-                        const approval = msg.hitlApproval;
-                        return (
-                          <div
-                            key={msgIndex}
-                            className="p-4 rounded-xl border border-amber-300/70 dark:border-amber-500/30 bg-white dark:bg-[#161920] space-y-3"
-                          >
-                            {approval.tool_name && (
-                              <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400 font-mono">
-                                {approval.tool_name}
+                    {totalPendingApprovals > 0 ? (
+                      <>
+                        {pendingApprovals.map(({ msg, msgIndex }) => {
+                          const approval = msg.hitlApproval;
+                          return (
+                            <div
+                              key={`chat_${msgIndex}`}
+                              className="p-4 rounded-xl border border-amber-300/70 dark:border-amber-500/30 bg-white dark:bg-[#161920] space-y-3"
+                            >
+                              <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                                Pending Confirmation
                               </div>
-                            )}
+                              <div className="text-sm font-semibold text-[#0f172a] dark:text-white leading-snug">
+                                {approval.summary || "Action awaiting your confirmation"}
+                              </div>
+
+                              <div className="flex items-center gap-2 pt-1">
+                                {onApproveAction && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onApproveAction(approval, msgIndex)}
+                                    className="flex-1 py-1.5 px-3 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium flex items-center justify-center gap-1 cursor-pointer"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>Approve</span>
+                                  </button>
+                                )}
+                                {onRejectAction && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRejectAction(approval, msgIndex)}
+                                    className="py-1.5 px-3 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] hover:bg-[#f8fafc] flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                    <span>Decline</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {externalPendingItems.map((item) => (
+                          <div
+                            key={item.id}
+                            className="p-4 rounded-xl border border-amber-300/70 dark:border-amber-500/30 bg-white dark:bg-[#161920] space-y-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                              <span>
+                                {item.kind === "hitl_run"
+                                  ? "Saved Approval"
+                                  : item.alert_type === "EMAIL_MEETING_REQUEST"
+                                  ? "Calendar Request"
+                                  : item.alert_type === "EMAIL_ACTION_ITEM"
+                                  ? "Email Task"
+                                  : item.alert_type === "SCHEDULE_CONFLICT"
+                                  ? "Schedule Conflict"
+                                  : "Proactive Approval"}
+                              </span>
+                            </div>
                             <div className="text-sm font-semibold text-[#0f172a] dark:text-white leading-snug">
-                              {approval.summary || approval.tool_name}
+                              {item.kind === "hitl_run" ? item.summary : item.title}
                             </div>
-                            <div className="text-xs text-[#64748b] dark:text-[#94a3b8]">
-                              Status: Pending your confirmation
-                            </div>
+                            {item.description && (
+                              <p className="text-xs text-[#64748b] dark:text-[#94a3b8] line-clamp-2">
+                                {item.description}
+                              </p>
+                            )}
 
                             <div className="flex items-center gap-2 pt-1">
-                              {onApproveAction && (
-                                <button
-                                  type="button"
-                                  onClick={() => onApproveAction(approval, msgIndex)}
-                                  className="flex-1 py-1.5 px-3 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium flex items-center justify-center gap-1 cursor-pointer"
-                                >
-                                  <Check className="w-3.5 h-3.5" />
-                                  <span>Approve</span>
-                                </button>
-                              )}
-                              {onRejectAction && (
-                                <button
-                                  type="button"
-                                  onClick={() => onRejectAction(approval, msgIndex)}
-                                  className="py-1.5 px-3 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] hover:bg-[#f8fafc] flex items-center gap-1 cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                  <span>Decline</span>
-                                </button>
+                              {item.kind === "hitl_run" ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleServerHitlDecision(item, "APPROVED")}
+                                    className="flex-1 py-1.5 px-3 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium flex items-center justify-center gap-1 cursor-pointer"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>Approve</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleServerHitlDecision(item, "REJECTED")}
+                                    className="py-1.5 px-3 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] hover:bg-[#f8fafc] flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                    <span>Decline</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => triggerAlertPrompt(item)}
+                                    className="flex-1 py-1.5 px-3 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium flex items-center justify-center gap-1 cursor-pointer"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>Review &amp; Act</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDismissPendingAlert(item.alert_id || item.id)}
+                                    className="py-1.5 px-3 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] hover:bg-[#f8fafc] flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                    <span>Dismiss</span>
+                                  </button>
+                                </>
                               )}
                             </div>
                           </div>
-                        );
-                      })
+                        ))}
+                      </>
                     ) : (
                       <div className="py-10 text-center text-xs text-[#64748b] dark:text-[#94a3b8] border border-dashed border-[#e2e8f0] dark:border-white/[0.08] rounded-xl">
                         No actions awaiting confirmation.
@@ -693,25 +983,92 @@ export const TasksView: React.FC<TasksViewProps> = ({
           )}
 
           {activeTab === "approvals" && (
-            <div className="flex-1 rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] p-5 overflow-y-auto space-y-3">
-              {pendingApprovals.length > 0 ? (
-                <CopilotFeed
-                  messages={pendingApprovals.map((p) => p.msg)}
-                  isLoading={chatLoading}
-                  onApproveAction={
-                    onApproveAction
-                      ? (approval, localIdx) =>
-                          onApproveAction(approval, pendingApprovals[localIdx].msgIndex)
-                      : undefined
-                  }
-                  onRejectAction={
-                    onRejectAction
-                      ? (approval, localIdx) =>
-                          onRejectAction(approval, pendingApprovals[localIdx].msgIndex)
-                      : undefined
-                  }
-                  onRollbackRun={onRollbackRun}
-                />
+            <div className="flex-1 rounded-2xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] p-5 overflow-y-auto space-y-4">
+              {totalPendingApprovals > 0 ? (
+                <>
+                  {pendingApprovals.length > 0 && (
+                    <CopilotFeed
+                      messages={pendingApprovals.map((p) => p.msg)}
+                      isLoading={chatLoading}
+                      onApproveAction={
+                        onApproveAction
+                          ? (approval, localIdx) =>
+                              onApproveAction(approval, pendingApprovals[localIdx].msgIndex)
+                          : undefined
+                      }
+                      onRejectAction={
+                        onRejectAction
+                          ? (approval, localIdx) =>
+                              onRejectAction(approval, pendingApprovals[localIdx].msgIndex)
+                          : undefined
+                      }
+                      onRollbackRun={onRollbackRun}
+                    />
+                  )}
+                  {externalPendingItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-4 rounded-xl border border-amber-300/70 dark:border-amber-500/30 bg-[#fffbeb]/40 dark:bg-amber-950/20 space-y-2.5"
+                    >
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                        {item.kind === "hitl_run"
+                          ? "Saved Approval"
+                          : item.alert_type === "EMAIL_MEETING_REQUEST"
+                          ? "Calendar Request"
+                          : item.alert_type === "EMAIL_ACTION_ITEM"
+                          ? "Email Task"
+                          : item.alert_type === "SCHEDULE_CONFLICT"
+                          ? "Schedule Conflict"
+                          : "Proactive Approval"}
+                      </div>
+                      <div className="text-sm font-semibold text-[#0f172a] dark:text-white">
+                        {item.kind === "hitl_run" ? item.summary : item.title}
+                      </div>
+                      {item.description && (
+                        <p className="text-xs text-[#64748b] dark:text-[#94a3b8]">
+                          {item.description}
+                        </p>
+                      )}
+                      <div className="flex items-center gap-2 pt-1">
+                        {item.kind === "hitl_run" ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleServerHitlDecision(item, "APPROVED")}
+                              className="py-1.5 px-4 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleServerHitlDecision(item, "REJECTED")}
+                              className="py-1.5 px-4 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] cursor-pointer"
+                            >
+                              Decline
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => triggerAlertPrompt(item)}
+                              className="py-1.5 px-4 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium cursor-pointer"
+                            >
+                              Review &amp; Act
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDismissPendingAlert(item.alert_id || item.id)}
+                              className="py-1.5 px-4 rounded-lg border border-[#cbd5e1] dark:border-white/[0.15] text-xs font-medium text-[#475569] dark:text-[#cbd5e1] cursor-pointer"
+                            >
+                              Dismiss
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </>
               ) : (
                 <div className="py-12 text-center text-sm text-[#64748b] dark:text-[#94a3b8]">
                   No actions awaiting approval right now.
@@ -836,7 +1193,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
             </div>
             <div className="p-4 rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-[#f8fafc] dark:bg-[#161920] text-center space-y-2.5">
               <div className="text-sm font-semibold text-[#0f172a] dark:text-white">
-                {pendingApprovals.length} Approval{pendingApprovals.length === 1 ? "" : "s"} Pending
+                {totalPendingApprovals} Approval{totalPendingApprovals === 1 ? "" : "s"} Pending
               </div>
               {pendingApprovals.length > 0 && onApproveAction ? (
                 <button
@@ -851,6 +1208,14 @@ export const TasksView: React.FC<TasksViewProps> = ({
                 >
                   Approve Next Action
                 </button>
+              ) : externalPendingItems.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("approvals")}
+                  className="w-full py-2 px-3 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-xs font-medium cursor-pointer"
+                >
+                  Review Pending ({externalPendingItems.length})
+                </button>
               ) : (
                 <div className="text-xs text-[#64748b] dark:text-[#94a3b8]">
                   All queued actions resolved.
@@ -863,6 +1228,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
           {(chatMessages.length > 0 || chatLoading) && (
             <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
               <CopilotFeed
+                compact
                 messages={chatMessages}
                 isLoading={chatLoading}
                 onApproveAction={onApproveAction}

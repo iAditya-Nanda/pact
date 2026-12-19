@@ -27,6 +27,7 @@ import {
 } from "@/components/dashboard/CopilotFeed";
 import { ProactiveAlertsCard } from "@/components/dashboard/ProactiveAlertsCard";
 import { DailyAgendaTimeline } from "@/components/dashboard/DailyAgendaTimeline";
+import { usePactEvents } from "@/lib/usePactEvents";
 
 interface HubMetrics {
   total_runs: number;
@@ -135,6 +136,15 @@ export const PactHubView: React.FC<PactHubViewProps> = ({
     }, 0);
     return () => clearTimeout(timer);
   }, [loadHubTelemetry]);
+
+  usePactEvents({
+    getAuthHeaders,
+    onEvent: (evt) => {
+      if (evt.event === "audit_update" || evt.event === "proactive_alert") {
+        void loadHubTelemetry();
+      }
+    },
+  });
 
   const handleRefreshAll = async () => {
     await Promise.all([onRefreshWorkspace(), loadHubTelemetry()]);

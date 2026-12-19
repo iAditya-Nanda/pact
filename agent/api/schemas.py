@@ -12,6 +12,18 @@ class ChatRequest(BaseModel):
         default=None,
         description="Optional client-generated request ID for cross-request idempotent deduplication",
     )
+    conversation_history: List[Dict[str, str]] = Field(
+        default_factory=list,
+        description="Recent conversation turns [{role: 'user'|'assistant', content: '...'}] for multi-turn memory",
+    )
+    timezone: Optional[str] = Field(
+        default=None,
+        description="Caller IANA timezone (e.g. Asia/Kolkata) so local times never drift to UTC",
+    )
+    active_app: Optional[str] = Field(
+        default=None,
+        description="Current active UI view (gmail, calendar, tasks, hub)",
+    )
 
 
 class ChatResponse(BaseModel):

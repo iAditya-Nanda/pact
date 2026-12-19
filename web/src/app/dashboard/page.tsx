@@ -243,14 +243,29 @@ export default function DashboardPage() {
           ? crypto.randomUUID()
           : `req_${Date.now()}`;
 
+      const conversationHistory = chatMessages
+        .slice(-8)
+        .filter((m) => m.text && m.text.trim())
+        .map((m) => ({
+          role: m.sender === "user" ? "user" : "assistant",
+          content: m.text.trim(),
+        }));
+
+      const browserTimezone =
+        typeof Intl !== "undefined"
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata"
+          : "Asia/Kolkata";
+
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { ...authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({
           message: msg,
-          activeApp: activeAppWindow,
+          activeApp: activeAppWindow || "pact_hub",
+          timezone: browserTimezone,
           userId: user?.id || "default_user",
           clientRequestId,
+          conversationHistory,
         }),
       });
 
@@ -282,6 +297,9 @@ export default function DashboardPage() {
         ]);
 
         if (data.workspace) setWorkspace(data.workspace);
+        if (data.status === "COMPLETED") {
+          void refreshWorkspace();
+        }
       } else {
         setChatMessages((prev) => [
           ...prev,
@@ -506,9 +524,11 @@ export default function DashboardPage() {
           id="tour-brand"
           className="w-64 shrink-0 h-full px-5 border-r border-[#e2e8f0] dark:border-white/[0.08] flex items-center gap-3"
         >
-          <div className="w-9 h-9 rounded-xl bg-[#2563eb] text-white flex items-center justify-center font-bold text-base shrink-0">
-            P
-          </div>
+          <img
+            src="/pact-logo.jpg"
+            alt="PACT logo"
+            className="w-9 h-9 rounded-xl object-cover bg-white ring-1 ring-[#e2e8f0] dark:ring-white/15 shrink-0"
+          />
           <div className="min-w-0">
             <div className="text-base font-bold tracking-tight text-[#0f172a] dark:text-white leading-tight">
               PACT
@@ -737,6 +757,7 @@ export default function DashboardPage() {
               userEmail={displayEmail}
               onRefresh={refreshWorkspace}
               isRefreshing={isCheckingWorkspace}
+              getAuthHeaders={getAuthHeaders}
               onAskAiAboutEmail={(email) => {
                 setActiveAppWindow(null);
                 executeChatCommand(
@@ -759,6 +780,7 @@ export default function DashboardPage() {
               userEmail={displayEmail}
               onRefresh={refreshWorkspace}
               isRefreshing={isCheckingWorkspace}
+              getAuthHeaders={getAuthHeaders}
               onResolveConflict={(event) => {
                 executeChatCommand(
                   `Check conflicts and reschedule "${event.title}" from ${event.startTime} to an open slot.`
@@ -789,6 +811,7 @@ export default function DashboardPage() {
               userEmail={displayEmail}
               onRefresh={refreshWorkspace}
               isRefreshing={isCheckingWorkspace}
+              getAuthHeaders={getAuthHeaders}
               onAddTask={(task) => {
                 executeChatCommand(`Create a task: "${task.title}"`);
               }}

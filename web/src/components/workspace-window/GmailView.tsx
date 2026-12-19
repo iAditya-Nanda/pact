@@ -39,6 +39,7 @@ interface GmailViewProps {
   isRefreshing?: boolean;
   onAskAiAboutEmail?: (email: WorkspaceEmail) => void;
   onSendViaAgent?: (payload: { to: string; subject: string; body: string }) => void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
 export const GmailView: React.FC<GmailViewProps> = ({
@@ -49,6 +50,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
   isRefreshing = false,
   onAskAiAboutEmail,
   onSendViaAgent,
+  getAuthHeaders,
 }) => {
   // Navigation, Folder, and Search state
   const [folder, setFolder] = useState<"inbox" | "starred" | "sent" | "drafts">("inbox");
@@ -66,22 +68,70 @@ export const GmailView: React.FC<GmailViewProps> = ({
   const [composeBody, setComposeBody] = useState("");
   const [composeSent, setComposeSent] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [sentEmails, setSentEmails] = useState<WorkspaceEmail[]>([]);
+  const [draftEmails, setDraftEmails] = useState<WorkspaceEmail[]>([]);
 
-  const toggleStar = (id: string, e: React.MouseEvent) => {
+  React.useEffect(() => {
+    if (!getAuthHeaders || (folder !== "sent" && folder !== "drafts")) return;
+    let cancelled = false;
+    const loadFolder = async () => {
+      try {
+        const headers = await getAuthHeaders();
+        const endpoint = folder === "sent" ? "/api/workspace/sync/emails/sent" : "/api/workspace/sync/emails/drafts";
+        const res = await fetch(endpoint, { headers });
+        if (!res.ok || cancelled) return;
+        const raw = await res.json();
+        const list: WorkspaceEmail[] = (Array.isArray(raw) ? raw : []).map((m: Record<string, unknown>) => ({
+          id: String(m.email_id || m.draft_id || ""),
+          sender: String(m.sender || m.recipient || "me"),
+          senderEmail: String(m.recipient || m.sender || "me"),
+          subject: String(m.subject || "(No Subject)"),
+          snippet: String(m.body || ""),
+          receivedAt: String(m.received_at || ""),
+          status: "read" as const,
+          priority: "normal" as const,
+        }));
+        if (folder === "sent") setSentEmails(list);
+        else setDraftEmails(list);
+      } catch {
+        // Non-fatal
+      }
+    };
+    void loadFolder();
+    return () => {
+      cancelled = true;
+    };
+  }, [folder, getAuthHeaders]);
+
+  const toggleStar = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const willStar = !starredIds.has(id);
     setStarredIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
+      if (willStar) next.add(id);
+      else next.delete(id);
       return next;
     });
+    if (getAuthHeaders) {
+      try {
+        const headers = await getAuthHeaders();
+        await fetch(`/api/workspace/sync/emails/${encodeURIComponent(id)}/labels`, {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            add_labels: willStar ? ["STARRED"] : [],
+            remove_labels: willStar ? [] : ["STARRED"],
+          }),
+        });
+      } catch {
+        // Keep optimistic UI
+      }
+    }
   };
 
   // Filter emails by search query, folder, and tabs
-  const filteredEmails = emails.filter((em) => {
+  const sourceList = folder === "sent" ? sentEmails : folder === "drafts" ? draftEmails : emails;
+  const filteredEmails = sourceList.filter((em) => {
     const q = searchQuery.toLowerCase();
     const matchesSearch =
       !q ||
@@ -91,8 +141,7 @@ export const GmailView: React.FC<GmailViewProps> = ({
 
     if (!matchesSearch) return false;
     if (folder === "starred") return starredIds.has(em.id);
-    if (folder === "sent") return false;
-    if (folder === "drafts") return false;
+    if (folder === "sent" || folder === "drafts") return true;
 
     if (officialTab === "promotions") {
       return (

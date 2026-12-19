@@ -61,6 +61,7 @@ export interface ChatMessageItem {
 interface CopilotFeedProps {
   messages: ChatMessageItem[];
   isLoading?: boolean;
+  compact?: boolean;
   emptyTitle?: string;
   emptyDescription?: string;
   quickPrompts?: string[];
@@ -68,6 +69,61 @@ interface CopilotFeedProps {
   onApproveAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRejectAction?: (approval: HitlApprovalData, msgIndex: number) => Promise<void>;
   onRollbackRun?: (runId: string, msgIndex: number) => Promise<void>;
+}
+
+/**
+ * Lightweight, XSS-safe inline Markdown renderer for AI messages:
+ * converts **bold**, *italic*, `code`, and bullet prefixes into crisp JSX
+ * without letting raw asterisks or markdown tokens leak into the UI.
+ */
+function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[] {
+  const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g);
+  return tokens.map((tok, i) => {
+    const key = `${keyPrefix}_${i}`;
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return (
+        <strong key={key} className="font-semibold text-[#0f172a] dark:text-white">
+          {tok.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return (
+        <code
+          key={key}
+          className="px-1 py-0.5 rounded bg-[#e2e8f0]/70 dark:bg-white/[0.1] font-mono text-[0.9em]"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+      return <em key={key}>{tok.slice(1, -1)}</em>;
+    }
+    return <React.Fragment key={key}>{tok.replace(/\*\*/g, "")}</React.Fragment>;
+  });
+}
+
+function renderMessageText(text: string): React.ReactNode {
+  const lines = text.split(/\r?\n/);
+  return (
+    <div className="space-y-1">
+      {lines.map((rawLine, idx) => {
+        const line = rawLine.trim();
+        if (!line) return <div key={idx} className="h-1" />;
+        const bulletMatch = line.match(/^[-*]\s+(.*)$/);
+        if (bulletMatch) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-1">
+              <span className="text-[#94a3b8] leading-snug">•</span>
+              <span className="min-w-0 flex-1">{renderInlineMarkdown(bulletMatch[1], `l${idx}`)}</span>
+            </div>
+          );
+        }
+        return <div key={idx}>{renderInlineMarkdown(line, `l${idx}`)}</div>;
+      })}
+    </div>
+  );
 }
 
 function summarizeStepParams(params?: Record<string, unknown>): string {
@@ -87,11 +143,13 @@ function summarizeStepParams(params?: Record<string, unknown>): string {
 export const CopilotFeed: React.FC<CopilotFeedProps> = ({
   messages,
   isLoading = false,
+  compact = false,
   onApproveAction,
   onRejectAction,
   onRollbackRun,
 }) => {
   const [expandedPayloadIdx, setExpandedPayloadIdx] = useState<number | null>(null);
+  const [expandedPlanIdx, setExpandedPlanIdx] = useState<number | null>(null);
   const [busyIdx, setBusyIdx] = useState<number | null>(null);
 
   const runAction = async (idx: number, fn?: () => Promise<void>) => {
@@ -114,146 +172,132 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
         const approval = m.hitlApproval;
         const plan = m.executionPlan;
         const showPayload = expandedPayloadIdx === idx;
+        const showPlan = expandedPlanIdx === idx;
         const isHandled = Boolean(m.decisionHandled);
 
         return (
           <div key={idx} className="space-y-2.5">
             {m.sender === "user" ? (
               <div className="flex justify-end">
-                <div className="max-w-[85%] px-4 py-2.5 rounded-xl bg-[#2563eb] text-white text-sm leading-relaxed select-text">
+                <div className={`${compact ? "max-w-[92%] px-3 py-2 text-xs" : "max-w-[85%] px-4 py-2.5 text-sm"} rounded-xl bg-[#2563eb] text-white leading-relaxed select-text break-words`}>
                   {m.text}
                 </div>
               </div>
             ) : (
-              <div className="px-4 py-3 rounded-xl bg-[#f8fafc] dark:bg-[#161920] border border-[#e2e8f0] dark:border-white/[0.08] text-sm text-[#1e293b] dark:text-[#e2e8f0] leading-relaxed select-text whitespace-pre-wrap">
-                {m.text}
+              <div className={`${compact ? "px-3 py-2.5 text-xs" : "px-4 py-3 text-sm"} rounded-xl bg-[#f8fafc] dark:bg-[#161920] border border-[#e2e8f0] dark:border-white/[0.08] text-[#1e293b] dark:text-[#e2e8f0] leading-relaxed select-text break-words`}>
+                {renderMessageText(m.text)}
               </div>
             )}
 
-            {/* Live Multi-Step Execution Plan Table (DAG Planner Output) */}
+            {/* Internal execution plan kept hidden by default — opt-in technical toggle */}
             {plan && plan.steps && plan.steps.length > 0 && (
-              <div className="rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-[#f1f5f9] dark:border-white/[0.06] bg-[#f8fafc] dark:bg-[#161920] flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="font-semibold text-[#0f172a] dark:text-white truncate">
-                    Execution Plan: {plan.objective}
-                  </div>
-                  <div className="font-mono text-[#64748b] dark:text-[#94a3b8] shrink-0">
-                    {plan.steps.filter((s) => s.status === "SUCCESS").length}/
-                    {plan.steps.length} steps · Run {plan.run_id.slice(0, 8)}
-                  </div>
-                </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setExpandedPlanIdx(showPlan ? null : idx)}
+                  className="text-[11px] text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <span>
+                    {showPlan ? "Hide technical details" : "Technical details"}
+                  </span>
+                  {showPlan ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
+                  )}
+                </button>
 
-                <div className="divide-y divide-[#f1f5f9] dark:divide-white/[0.06]">
-                  {plan.steps.map((step, sIdx) => {
-                    const paramHint = summarizeStepParams(step.parameters);
-                    const isWrite = step.risk_tier === "TIER_1_CONSEQUENTIAL";
-                    return (
-                      <div
-                        key={step.step_id || sIdx}
-                        className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {step.status === "SUCCESS" || step.status === "APPROVED" ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                          ) : step.status === "SUSPENDED_APPROVAL" ? (
-                            <PauseCircle className="w-4 h-4 text-amber-500 shrink-0" />
-                          ) : step.status === "FAILED" || step.status === "REJECTED" ? (
-                            <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
-                          ) : (
-                            <Clock className="w-4 h-4 text-[#94a3b8] shrink-0" />
-                          )}
+                {showPlan && (
+                  <div className="mt-2 rounded-xl border border-[#e2e8f0] dark:border-white/[0.08] bg-white dark:bg-[#12151c] overflow-hidden">
+                    <div className="px-3.5 py-2 border-b border-[#f1f5f9] dark:border-white/[0.06] bg-[#f8fafc] dark:bg-[#161920] flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-[#475569] dark:text-[#cbd5e1] truncate">
+                        Run {plan.run_id.slice(0, 12)}
+                      </span>
+                      <span className="font-mono text-[#64748b] dark:text-[#94a3b8] shrink-0">
+                        {plan.steps.filter((s) => s.status === "SUCCESS").length}/
+                        {plan.steps.length} steps
+                      </span>
+                    </div>
 
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[#64748b] dark:text-[#94a3b8] font-medium">
-                                Step {sIdx + 1}
-                              </span>
-                              <code className="font-mono font-semibold text-[#0f172a] dark:text-[#f8fafc]">
-                                {step.tool_name}
-                              </code>
-                              <span className="text-[#64748b] dark:text-[#94a3b8]">
-                                · {isWrite ? "Write (Approval gated)" : "Read-only"}
-                              </span>
-                            </div>
-                            {paramHint && (
-                              <div className="text-[11px] text-[#64748b] dark:text-[#94a3b8] truncate mt-0.5">
-                                {paramHint}
-                              </div>
+                    <div className="divide-y divide-[#f1f5f9] dark:divide-white/[0.06]">
+                      {plan.steps.map((step, sIdx) => {
+                        const paramHint = summarizeStepParams(step.parameters);
+                        const statusLabel =
+                          step.status === "SUSPENDED_APPROVAL"
+                            ? "Awaiting Approval"
+                            : step.status === "SUCCESS"
+                            ? "Done"
+                            : step.status;
+                        return (
+                          <div
+                            key={step.step_id || sIdx}
+                            className="px-3.5 py-2 flex items-start gap-2 text-[11px]"
+                          >
+                            {step.status === "SUCCESS" || step.status === "APPROVED" ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                            ) : step.status === "SUSPENDED_APPROVAL" ? (
+                              <PauseCircle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                            ) : step.status === "FAILED" || step.status === "REJECTED" ? (
+                              <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5 text-[#94a3b8] shrink-0 mt-0.5" />
                             )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <code className="font-mono font-medium text-[#0f172a] dark:text-[#f8fafc] truncate">
+                                  {step.tool_name}
+                                </code>
+                                <span className="font-medium text-[#475569] dark:text-[#cbd5e1] shrink-0">
+                                  {statusLabel}
+                                </span>
+                              </div>
+                              {paramHint && (
+                                <div className="text-[10px] text-[#64748b] dark:text-[#94a3b8] truncate mt-0.5">
+                                  {paramHint}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-
-                        <div className="flex items-center gap-3 shrink-0 text-[11px] font-mono text-[#64748b] dark:text-[#94a3b8]">
-                          {step.idempotency_key && (
-                            <span
-                              title={`Idempotency SHA-256: ${step.idempotency_key}`}
-                              className="hidden sm:inline"
-                            >
-                              key:{step.idempotency_key.slice(0, 8)}
-                            </span>
-                          )}
-                          <span className="font-sans font-medium text-[#0f172a] dark:text-[#cbd5e1]">
-                            {step.status === "SUSPENDED_APPROVAL"
-                              ? "Awaiting Approval"
-                              : step.status === "SUCCESS"
-                              ? "Done"
-                              : step.status}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
-            {/* SHA-256 Verified Action Confirmation Card */}
+            {/* Clean Human-Readable Action Confirmation Card */}
             {approval && (
-              <div className="p-5 rounded-xl border border-[#e2e8f0] dark:border-white/[0.1] bg-[#f8fafc] dark:bg-[#161920] space-y-3.5 text-left">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-[#0f172a] dark:text-white">
+              <div className={`${compact ? "p-3.5 space-y-2.5" : "p-5 space-y-3.5"} rounded-xl border border-[#e2e8f0] dark:border-white/[0.1] bg-[#f8fafc] dark:bg-[#161920] text-left`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div className={`flex items-center gap-1.5 ${compact ? "text-xs" : "text-sm"} font-semibold text-[#0f172a] dark:text-white`}>
                     <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
-                    <span>Action Confirmation Required</span>
-                    {approval.tool_name && (
-                      <code className="text-xs font-mono font-normal text-[#64748b] dark:text-[#94a3b8]">
-                        ({approval.tool_name})
-                      </code>
-                    )}
+                    <span>Please Confirm</span>
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    {approval.payload_hash && (
-                      <span
-                        title={`SHA-256 Verification Hash: ${approval.payload_hash}`}
-                        className="text-[11px] font-mono text-[#64748b] dark:text-[#94a3b8]"
-                      >
-                        sha256:{approval.payload_hash.slice(0, 10)}
-                      </span>
-                    )}
-                    {approval.payload && (
-                      <button
-                        type="button"
-                        onClick={() => setExpandedPayloadIdx(showPayload ? null : idx)}
-                        className="text-xs font-medium text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white flex items-center gap-1 cursor-pointer"
-                      >
-                        <span>{showPayload ? "Hide details" : "Inspect payload"}</span>
-                        {showPayload ? (
-                          <ChevronUp className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    )}
-                  </div>
+                  {approval.payload && (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedPayloadIdx(showPayload ? null : idx)}
+                      className="text-[11px] font-medium text-[#64748b] dark:text-[#94a3b8] hover:text-[#0f172a] dark:hover:text-white flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <span>{showPayload ? "Hide details" : "Details"}</span>
+                      {showPayload ? (
+                        <ChevronUp className="w-3 h-3" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3" />
+                      )}
+                    </button>
+                  )}
                 </div>
 
-                <div className="p-3.5 rounded-lg bg-white dark:bg-[#12151c] border border-[#e2e8f0] dark:border-white/[0.07] space-y-1.5 text-sm text-[#334155] dark:text-[#cbd5e1]">
-                  <div className="font-medium text-[#0f172a] dark:text-white">
-                    {approval.summary || `Run ${approval.tool_name}`}
+                <div className={`${compact ? "p-2.5 text-xs" : "p-3.5 text-sm"} rounded-lg bg-white dark:bg-[#12151c] border border-[#e2e8f0] dark:border-white/[0.07] space-y-1 text-[#334155] dark:text-[#cbd5e1]`}>
+                  <div className="font-medium text-[#0f172a] dark:text-white break-words">
+                    {renderMessageText(approval.summary || "Confirm this action to continue.")}
                   </div>
                   {approval.compensating_summary && (
-                    <div className="text-xs text-[#64748b] dark:text-[#94a3b8]">
-                      Rollback plan: {approval.compensating_summary}
+                    <div className="text-[11px] text-[#64748b] dark:text-[#94a3b8]">
+                      Can be undone after execution.
                     </div>
                   )}
                 </div>
@@ -266,14 +310,21 @@ export const CopilotFeed: React.FC<CopilotFeedProps> = ({
 
                 {approval.is_reversible === false && (
                   <div className="text-xs text-rose-600 dark:text-rose-400">
-                    Note: External email delivery cannot be undone once sent.
+                    Note: Sent emails cannot be undone.
                   </div>
                 )}
 
                 {showPayload && approval.payload && (
-                  <pre className="p-3 rounded-lg bg-white dark:bg-[#0d0f14] border border-[#e2e8f0] dark:border-white/[0.08] text-xs font-mono overflow-x-auto text-[#0f172a] dark:text-[#e2e8f0] select-text">
-                    {JSON.stringify(approval.payload, null, 2)}
-                  </pre>
+                  <div className="space-y-1.5">
+                    {approval.payload_hash && (
+                      <div className="text-[10px] font-mono text-[#64748b] dark:text-[#94a3b8] break-all">
+                        sha256: {approval.payload_hash}
+                      </div>
+                    )}
+                    <pre className="p-2.5 rounded-lg bg-white dark:bg-[#0d0f14] border border-[#e2e8f0] dark:border-white/[0.08] text-[11px] font-mono overflow-x-auto text-[#0f172a] dark:text-[#e2e8f0] select-text">
+                      {JSON.stringify(approval.payload, null, 2)}
+                    </pre>
+                  </div>
                 )}
 
                 {isHandled ? (

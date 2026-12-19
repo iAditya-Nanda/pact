@@ -1,25 +1,66 @@
+from datetime import datetime, timezone
 import re
+from typing import Dict, List, Optional
 from agent.engine.prompts import INTENT_FEW_SHOTS, INTENT_SYSTEM_PROMPT
 from agent.engine.router import LLMRouter, ModelTier, llm_router
 from agent.models.intent import ActionType, IntentCategory, ParsedIntent
+
+
+def _format_history_block(history: Optional[List[Dict[str, str]]]) -> str:
+    if not history:
+        return ""
+    lines = []
+    for turn in history[-8:]:
+        role = str(turn.get("role", "user")).capitalize()
+        content = str(turn.get("content", "")).strip()
+        if content:
+            lines.append(f"{role}: {content[:400]}")
+    if not lines:
+        return ""
+    return (
+        "\nRecent Conversation History (use this to resolve follow-up answers like dates, times, titles, or recipients!):\n"
+        + "\n".join(lines)
+        + "\n"
+    )
 
 
 class IntentExtractionService:
     def __init__(self, router: LLMRouter = llm_router):
         self.router = router
 
-    def extract_intent(self, instruction: str) -> ParsedIntent:
+    def extract_intent(
+        self,
+        instruction: str,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        workspace_context: Optional[str] = None,
+    ) -> ParsedIntent:
         """
         Parse a natural language instruction into a validated ParsedIntent using Tier A
         (with automatic Tier B escalation on ambiguity or Tier A unavailability).
+        Preserves multi-turn context and live workspace briefing.
         """
-        user_prompt = f"""
-{INTENT_FEW_SHOTS}
+        history_block = _format_history_block(conversation_history)
+        context_block = f"\nLive Workspace Briefing:\n{workspace_context}\n" if workspace_context else ""
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        merged_for_fallback = instruction
+        if conversation_history:
+            prior_user_msgs = [
+                str(t.get("content", "")).strip()
+                for t in conversation_history[-4:]
+                if str(t.get("role", "")).lower() == "user" and str(t.get("content", "")).strip()
+            ]
+            if prior_user_msgs:
+                merged_for_fallback = f"{prior_user_msgs[-1]} | Follow-up: {instruction}"
 
-Now analyze this instruction:
+        user_prompt = f"""
+Current UTC Time: {now_iso}
+{context_block}
+{INTENT_FEW_SHOTS}
+{history_block}
+Now analyze the latest user instruction (use the Live Workspace Briefing and Recent Conversation History above to resolve references like "this meeting", "the email from Aditya", dates, local times, and real IDs):
 User: "{instruction}"
 """
-        fallback_data = self._heuristic_fallback(instruction)
+        fallback_data = self._heuristic_fallback(merged_for_fallback)
 
         try:
             intent, _ = self.router.generate_structured(

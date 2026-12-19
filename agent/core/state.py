@@ -9,6 +9,10 @@ class AgentState(TypedDict, total=False):
     run_id: str
     user_id: str
     raw_instruction: str
+    conversation_history: List[Dict[str, str]]
+    timezone: Optional[str]
+    active_app: Optional[str]
+    workspace_context: Optional[str]
     
     # Intent Analysis
     intent: Optional[Dict[str, Any]]

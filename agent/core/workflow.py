@@ -7,6 +7,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from agent.core.binding import BindingResolutionError, resolve_step_parameters
+from agent.core.context_builder import WorkspaceContextBuilder
 from agent.core.state import AgentState
 from agent.db.connection import db_manager
 from agent.db.preferences_repo import PreferencesRepository
@@ -29,6 +30,7 @@ class WorkflowEngine:
         self.manager = manager
         self.pref_repo = PreferencesRepository(manager)
         self.registry = registry or ToolRegistry(manager=manager)
+        self.context_builder = WorkspaceContextBuilder(manager=manager)
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -80,11 +82,12 @@ class WorkflowEngine:
         instruction = state.get("raw_instruction", "")
         user_id = state.get("user_id", "default_user")
         run_id = state.get("run_id", "run_unknown")
+        history = state.get("conversation_history") or []
 
         with tracer.start_span(
             "intent_extraction",
             trace_id=run_id,
-            attributes={"instruction": instruction, "user_id": user_id},
+            attributes={"instruction": instruction, "user_id": user_id, "history_turns": len(history)},
         ):
             sec_check = security_sanitizer.analyze_instruction(instruction, user_id=user_id)
             if not sec_check.is_safe:
@@ -94,11 +97,22 @@ class WorkflowEngine:
                     "final_summary": f"Security violation blocked: {sec_check.reason}",
                 }
 
-            intent: ParsedIntent = intent_service.extract_intent(sec_check.sanitized_instruction)
+            ws_context = self.context_builder.format_briefing(
+                user_id=user_id,
+                tz_name=state.get("timezone"),
+                active_app=state.get("active_app"),
+            )
+
+            intent: ParsedIntent = intent_service.extract_intent(
+                sec_check.sanitized_instruction,
+                conversation_history=history,
+                workspace_context=ws_context,
+            )
 
             if intent.requires_clarification:
                 return {
                     "intent": intent.model_dump(mode="json"),
+                    "workspace_context": ws_context,
                     "requires_clarification": True,
                     "clarification_prompt": intent.clarification_prompt,
                     "status": "CLARIFICATION_NEEDED",
@@ -107,6 +121,7 @@ class WorkflowEngine:
 
             return {
                 "intent": intent.model_dump(mode="json"),
+                "workspace_context": ws_context,
                 "requires_clarification": False,
                 "status": "PLANNING",
             }
@@ -128,6 +143,8 @@ class WorkflowEngine:
                 preferences=active_prefs,
                 run_id=run_id,
                 replan_reason=replan_reason,
+                conversation_history=state.get("conversation_history") or [],
+                workspace_context=state.get("workspace_context"),
             )
 
             return {
@@ -169,6 +186,14 @@ class WorkflowEngine:
                     "status": "FAILED",
                     "error": f"Parameter binding failed for '{target_step.tool_name}': {exc}",
                 }
+
+            # 1b. Rebind hallucinated/placeholder target IDs against real observed outputs & live snapshot
+            resolved_params = self.context_builder.ground_tool_target(
+                tool_name=target_step.tool_name,
+                parameters=resolved_params,
+                user_id=user_id,
+                observed_history=history,
+            )
 
             target_step.parameters = resolved_params
             target_step.compute_idempotency_key(run_id)
@@ -294,6 +319,14 @@ class WorkflowEngine:
                     "error": str(exc),
                 }
 
+            # Rebind target IDs from real observed outputs / live workspace snapshot before executing
+            resolved_params = self.context_builder.ground_tool_target(
+                tool_name=step.tool_name,
+                parameters=resolved_params,
+                user_id=user_id,
+                observed_history=history,
+            )
+
             # Compute execution idempotency key on resolved parameters
             step.parameters = resolved_params
             step.compute_idempotency_key(run_id)
@@ -331,6 +364,15 @@ class WorkflowEngine:
 
             if exec_result.data and isinstance(exec_result.data, dict) and "compensating_action" in exec_result.data:
                 compensating_log.append(exec_result.data["compensating_action"])
+
+            if step.risk_tier == RiskTier.TIER_1_CONSEQUENTIAL or step.tool_name in {
+                "create_task",
+                "update_task",
+                "reopen_task",
+                "modify_email_labels",
+                "create_preference",
+            }:
+                self.context_builder.invalidate(user_id)
 
             if exec_result.status == ToolExecutionStatus.FAILED:
                 step.status = StepStatus.FAILED

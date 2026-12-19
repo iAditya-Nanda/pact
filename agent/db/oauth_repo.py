@@ -148,4 +148,13 @@ class OAuthTokenRepository:
                 return new_access
         except Exception:
             return None
+
+    def list_connected_users(self, provider: str = "google") -> List[str]:
+        """Return all user_ids that have stored OAuth credentials for the given provider."""
+        with self.manager.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM oauth_tokens WHERE provider = ?",
+                (provider,),
+            ).fetchall()
+        return [str(r["user_id"]) for r in rows if r["user_id"]]
         return None

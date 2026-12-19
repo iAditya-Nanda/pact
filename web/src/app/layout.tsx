@@ -13,6 +13,10 @@ const outfit = Outfit({
 export const metadata: Metadata = {
   title: "PACT | Proactive Agent for Coordinated Tasks",
   description: "Autonomous cross-application workflow orchestrator with verified tool execution and human-in-the-loop safety controls.",
+  icons: {
+    icon: "/pact-logo.jpg",
+    apple: "/pact-logo.jpg",
+  },
 };
 
 export default function RootLayout({

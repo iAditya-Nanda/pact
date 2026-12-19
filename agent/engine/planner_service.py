@@ -13,23 +13,42 @@ VALID_TOOLS: Set[str] = {
     "search_emails",
     "read_email",
     "draft_email",
+    "list_drafts",
+    "delete_draft",
     "send_email",
+    "reply_email",
+    "modify_email_labels",
+    "trash_email",
     "check_calendar_conflicts",
     "list_calendar_events",
+    "find_free_slots",
     "create_calendar_event",
+    "update_calendar_event",
     "reschedule_calendar_event",
     "cancel_calendar_event",
     "list_tasks",
     "create_task",
+    "update_task",
     "complete_task",
+    "reopen_task",
+    "delete_task",
+    "list_preferences",
+    "create_preference",
+    "delete_preference",
 }
 
 CONSEQUENTIAL_TOOLS: Set[str] = {
     "send_email",
+    "reply_email",
+    "delete_draft",
+    "trash_email",
     "create_calendar_event",
+    "update_calendar_event",
     "reschedule_calendar_event",
     "cancel_calendar_event",
     "complete_task",
+    "delete_task",
+    "delete_preference",
 }
 
 
@@ -70,38 +89,57 @@ def _allowed_tools_for_intent(intent: ParsedIntent) -> Set[str]:
         allowed = {
             "search_emails",
             "read_email",
+            "list_drafts",
             "check_calendar_conflicts",
             "list_calendar_events",
+            "find_free_slots",
             "list_tasks",
+            "list_preferences",
         }
     elif intent.category == IntentCategory.EMAIL:
         if intent.action == ActionType.CREATE:
-            allowed = {"search_emails", "read_email", "draft_email", "send_email"}
+            allowed = {"search_emails", "read_email", "list_drafts", "draft_email", "send_email", "reply_email"}
+        elif intent.action == ActionType.UPDATE:
+            allowed = {"search_emails", "read_email", "modify_email_labels", "reply_email"}
+        elif intent.action == ActionType.DELETE:
+            allowed = {"search_emails", "read_email", "list_drafts", "trash_email", "delete_draft"}
         else:
-            allowed = {"search_emails", "read_email"}
+            allowed = {"search_emails", "read_email", "list_drafts"}
     elif intent.category == IntentCategory.CALENDAR:
         if intent.action == ActionType.CREATE:
-            allowed = {"check_calendar_conflicts", "list_calendar_events", "create_calendar_event"}
+            allowed = {"check_calendar_conflicts", "list_calendar_events", "find_free_slots", "create_calendar_event"}
         elif intent.action == ActionType.UPDATE:
-            allowed = {"check_calendar_conflicts", "list_calendar_events", "reschedule_calendar_event"}
+            allowed = {"check_calendar_conflicts", "list_calendar_events", "find_free_slots", "reschedule_calendar_event", "update_calendar_event"}
         elif intent.action == ActionType.DELETE:
             allowed = {"check_calendar_conflicts", "list_calendar_events", "cancel_calendar_event"}
         else:
-            allowed = {"check_calendar_conflicts", "list_calendar_events"}
+            allowed = {"check_calendar_conflicts", "list_calendar_events", "find_free_slots"}
     elif intent.category == IntentCategory.TASK:
         if intent.action == ActionType.CREATE:
             allowed = {"list_tasks", "create_task"}
-        elif intent.action in {ActionType.UPDATE, ActionType.DELETE}:
-            allowed = {"list_tasks", "complete_task"}
+        elif intent.action == ActionType.UPDATE:
+            allowed = {"list_tasks", "update_task", "complete_task", "reopen_task"}
+        elif intent.action == ActionType.DELETE:
+            allowed = {"list_tasks", "delete_task", "complete_task"}
         else:
             allowed = {"list_tasks"}
+    elif intent.category == IntentCategory.PREFERENCE:
+        if intent.action == ActionType.CREATE:
+            allowed = {"list_preferences", "create_preference"}
+        elif intent.action == ActionType.DELETE:
+            allowed = {"list_preferences", "delete_preference"}
+        else:
+            allowed = {"list_preferences", "create_preference", "delete_preference"}
     else:
         allowed = set(VALID_TOOLS)
 
     if negated_cancel:
         allowed.discard("cancel_calendar_event")
+        allowed.discard("delete_task")
+        allowed.discard("trash_email")
     if negated_send:
         allowed.discard("send_email")
+        allowed.discard("reply_email")
     return allowed
 
 
@@ -115,6 +153,8 @@ class DAGPlanningService:
         preferences: Optional[List[UserPreference]] = None,
         run_id: Optional[str] = None,
         replan_reason: Optional[str] = None,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        workspace_context: Optional[str] = None,
     ) -> ExecutionPlan:
         """
         Synthesize a dependency-aware ExecutionPlan DAG using the Two-Tier LLMRouter
@@ -139,18 +179,35 @@ class DAGPlanningService:
             if replan_reason
             else ""
         )
+        history_block = ""
+        if conversation_history:
+            recent = [
+                f"{str(t.get('role', 'user')).capitalize()}: {str(t.get('content', '')).strip()[:300]}"
+                for t in conversation_history[-6:]
+                if str(t.get("content", "")).strip()
+            ]
+            if recent:
+                history_block = "\nRecent Conversation Context:\n" + "\n".join(recent) + "\n"
+
+        ws_block = (
+            f"\nLive Workspace Briefing (ALWAYS use exact real event_id/task_id/email_id from here; NEVER invent placeholder IDs):\n{workspace_context}\n"
+            if workspace_context
+            else ""
+        )
+
         prompt = f"""
 Current UTC Time: {now_iso}
+{ws_block}
 Goal / Objective: "{intent.raw_instruction}"
 Intent Category: {intent.category.value}
 Intent Action: {intent.action.value}
 Extracted Entities: {intent.entities}
-
+{history_block}
 Active User Preferences & Constraints:
 {prefs_text}
 {replan_block}
 Decompose this objective into an ordered DAG of PlanSteps using only the registered tools.
-Mark every mutating action (send_email, create_calendar_event, reschedule_calendar_event, cancel_calendar_event, complete_task) as TIER_1_CONSEQUENTIAL.
+Mark every mutating action (send_email, reply_email, trash_email, delete_draft, create_calendar_event, update_calendar_event, reschedule_calendar_event, cancel_calendar_event, complete_task, delete_task, delete_preference) as TIER_1_CONSEQUENTIAL.
 Return the ExecutionPlan JSON with run_id="{active_run_id}" and plan_id="plan_{uuid.uuid4().hex[:8]}".
 """
         fallback_plan = self._deterministic_fallback_plan(intent, active_run_id)

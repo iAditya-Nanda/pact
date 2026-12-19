@@ -65,6 +65,9 @@ class AgentOrchestrator:
         user_id: str = "default_user",
         run_id: Optional[str] = None,
         client_request_id: Optional[str] = None,
+        conversation_history: Optional[list] = None,
+        timezone_name: Optional[str] = None,
+        active_app: Optional[str] = None,
     ) -> AgentState:
         """
         Initiate a workflow run (or return existing state if client_request_id was already processed).
@@ -82,6 +85,9 @@ class AgentOrchestrator:
             "run_id": active_run_id,
             "user_id": user_id,
             "raw_instruction": instruction,
+            "conversation_history": list(conversation_history or [])[-10:],
+            "timezone": timezone_name,
+            "active_app": active_app,
             "execution_history": [],
             "compensating_log": [],
             "status": "INITIALIZED",

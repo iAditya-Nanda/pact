@@ -7,7 +7,9 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from agent.db.audit_repo import AuditRepository
 from agent.db.connection import DatabaseManager, db_manager
 from agent.db.oauth_repo import OAuthTokenRepository
+from agent.db.preferences_repo import PreferencesRepository
 from agent.models.plan import RiskTier, StepStatus
+from agent.models.preferences import ConstraintType, PreferenceScope, UserPreference
 from agent.models.tools import ToolExecutionResult, ToolExecutionStatus, VerificationResult
 from agent.reliability.fault_injector import fault_injector
 from agent.telemetry.tracer import tracer
@@ -26,6 +28,7 @@ class ToolRegistry:
         self.manager = manager
         self.audit_repo = AuditRepository(manager)
         self.oauth_repo = OAuthTokenRepository(manager)
+        self.pref_repo = PreferencesRepository(manager)
         self.email_adapter = MockEmailAdapter(manager)
         self.calendar_adapter = MockCalendarAdapter(manager)
         self.task_adapter = MockTaskAdapter(manager)
@@ -87,6 +90,8 @@ class ToolRegistry:
             "search_emails": (gmail.search_inbox, None),
             "read_email": (gmail.read_email, None),
             "draft_email": (gmail.create_draft, None),
+            "list_drafts": (gmail.list_drafts, None),
+            "delete_draft": (gmail.delete_draft, None),
             "send_email": (
                 gmail.send_email,
                 lambda _p, res: VerificationResult(
@@ -95,14 +100,33 @@ class ToolRegistry:
                     verification_details="Verified SENT label via Gmail REST API",
                 ),
             ),
+            "reply_email": (
+                gmail.reply_email,
+                lambda _p, res: VerificationResult(
+                    is_verified=gmail.verify_sent(res["message_id"]),
+                    verified_resource_id=res.get("message_id"),
+                    verification_details="Verified threaded reply SENT label via Gmail REST API",
+                ),
+            ),
+            "modify_email_labels": (gmail.modify_email_labels, None),
+            "trash_email": (gmail.trash_email, None),
             "list_calendar_events": (cal.list_events, None),
             "check_calendar_conflicts": (cal.check_conflicts, None),
+            "find_free_slots": (cal.find_free_slots, None),
             "create_calendar_event": (
                 cal.create_event,
                 lambda _p, res: VerificationResult(
                     is_verified=cal.get_event(res["event_id"]).get("status") != "cancelled",
                     verified_resource_id=res.get("event_id"),
                     verification_details="Verified event creation via Google Calendar API",
+                ),
+            ),
+            "update_calendar_event": (
+                cal.update_event,
+                lambda _p, res: VerificationResult(
+                    is_verified=bool(cal.get_event(res["event_id"]).get("id")),
+                    verified_resource_id=res.get("event_id"),
+                    verification_details="Verified event update via Google Calendar API",
                 ),
             ),
             "reschedule_calendar_event": (
@@ -123,6 +147,7 @@ class ToolRegistry:
             ),
             "list_tasks": (tasks.list_tasks, None),
             "create_task": (tasks.create_task, None),
+            "update_task": (tasks.update_task, None),
             "complete_task": (
                 tasks.complete_task,
                 lambda _p, res: VerificationResult(
@@ -131,6 +156,15 @@ class ToolRegistry:
                     verification_details="Verified completed status via Google Tasks API",
                 ),
             ),
+            "reopen_task": (
+                tasks.reopen_task,
+                lambda _p, res: VerificationResult(
+                    is_verified=tasks.get_task(res["task_id"]).get("status") == "needsAction",
+                    verified_resource_id=res.get("task_id"),
+                    verification_details="Verified reopened status via Google Tasks API",
+                ),
+            ),
+            "delete_task": (tasks.delete_task, None),
         }
         return live_map.get(tool_name)
 
@@ -226,7 +260,10 @@ class ToolRegistry:
                 if fault_error:
                     raise RuntimeError(fault_error)
 
-                raw_result = handler(**parameters)
+                invoke_params = dict(parameters)
+                if tool_name in {"list_preferences", "create_preference", "delete_preference"}:
+                    invoke_params["user_id"] = user_id
+                raw_result = handler(**invoke_params)
                 if isinstance(raw_result, list):
                     data_dict = [
                         item.model_dump() if hasattr(item, "model_dump") else item
@@ -286,24 +323,90 @@ class ToolRegistry:
             elapsed_ms=elapsed,
         )
 
+    def _tool_list_preferences(self, scope: Optional[str] = None, user_id: str = "default_user", **_kwargs):
+        parsed_scope = None
+        if scope:
+            try:
+                parsed_scope = PreferenceScope(str(scope).upper())
+            except Exception:
+                parsed_scope = None
+        return [p.model_dump(mode="json") for p in self.pref_repo.list_active(user_id=user_id, scope=parsed_scope)]
+
+    def _tool_create_preference(
+        self,
+        description: str,
+        scope: str = "CALENDAR",
+        constraint_type: str = "SOFT",
+        rule_key: Optional[str] = None,
+        parameters: Optional[Dict[str, Any]] = None,
+        user_id: str = "default_user",
+        **_kwargs,
+    ):
+        clean_desc = (description or "").strip()
+        if not clean_desc:
+            raise ValueError("Preference description is required.")
+        slug = (rule_key or clean_desc.lower().replace(" ", "_"))[:40]
+        pref = UserPreference(
+            preference_id=f"pref_{uuid.uuid4().hex[:8]}",
+            user_id=user_id,
+            scope=PreferenceScope(str(scope).upper()),
+            rule_key=slug,
+            description=clean_desc,
+            constraint_type=ConstraintType(str(constraint_type).upper()),
+            parameters=parameters or {},
+            allowed_overrides=[],
+            is_active=True,
+        )
+        saved = self.pref_repo.create_or_update(pref)
+        return {
+            **saved.model_dump(mode="json"),
+            "compensating_action": {
+                "tool_name": "delete_preference",
+                "parameters": {"preference_id": saved.preference_id},
+            },
+        }
+
+    def _tool_delete_preference(self, preference_id: str, user_id: str = "default_user", **_kwargs):
+        existing = self.pref_repo.get_by_id(preference_id)
+        if not existing or existing.user_id != user_id:
+            raise ValueError(f"Preference '{preference_id}' not found.")
+        self.pref_repo.delete(preference_id)
+        return {"preference_id": preference_id, "status": "DELETED"}
+
     def _register_default_tools(self) -> None:
         self.register_tool("search_emails", self.email_adapter.search_inbox, RiskTier.TIER_0_SAFE)
         self.register_tool("read_email", self.email_adapter.read_email, RiskTier.TIER_0_SAFE)
         self.register_tool("draft_email", self.email_adapter.create_draft, RiskTier.TIER_0_SAFE)
+        self.register_tool("list_drafts", self.email_adapter.list_drafts, RiskTier.TIER_0_SAFE)
+        self.register_tool("delete_draft", self.email_adapter.delete_draft, RiskTier.TIER_1_CONSEQUENTIAL)
         self.register_tool(
             "send_email",
             self.email_adapter.send_email,
             RiskTier.TIER_1_CONSEQUENTIAL,
             verifier=self._verify_email_sent,
         )
+        self.register_tool(
+            "reply_email",
+            self.email_adapter.reply_email,
+            RiskTier.TIER_1_CONSEQUENTIAL,
+            verifier=self._verify_email_sent,
+        )
+        self.register_tool("modify_email_labels", self.email_adapter.modify_email_labels, RiskTier.TIER_0_SAFE)
+        self.register_tool("trash_email", self.email_adapter.trash_email, RiskTier.TIER_1_CONSEQUENTIAL)
 
         self.register_tool("list_calendar_events", self.calendar_adapter.list_events, RiskTier.TIER_0_SAFE)
         self.register_tool("check_calendar_conflicts", self.calendar_adapter.check_conflicts, RiskTier.TIER_0_SAFE)
+        self.register_tool("find_free_slots", self.calendar_adapter.find_free_slots, RiskTier.TIER_0_SAFE)
         self.register_tool(
             "create_calendar_event",
             self.calendar_adapter.create_event,
             RiskTier.TIER_1_CONSEQUENTIAL,
             verifier=self._verify_event_created,
+        )
+        self.register_tool(
+            "update_calendar_event",
+            self.calendar_adapter.update_event,
+            RiskTier.TIER_1_CONSEQUENTIAL,
         )
         self.register_tool(
             "reschedule_calendar_event",
@@ -320,6 +423,7 @@ class ToolRegistry:
 
         self.register_tool("list_tasks", self.task_adapter.list_tasks, RiskTier.TIER_0_SAFE)
         self.register_tool("create_task", self.task_adapter.create_task, RiskTier.TIER_0_SAFE)
+        self.register_tool("update_task", self.task_adapter.update_task, RiskTier.TIER_0_SAFE)
         self.register_tool(
             "complete_task",
             self.task_adapter.complete_task,
@@ -327,6 +431,11 @@ class ToolRegistry:
             verifier=self._verify_task_completed,
         )
         self.register_tool("reopen_task", self.task_adapter.reopen_task, RiskTier.TIER_0_SAFE)
+        self.register_tool("delete_task", self.task_adapter.delete_task, RiskTier.TIER_1_CONSEQUENTIAL)
+
+        self.register_tool("list_preferences", self._tool_list_preferences, RiskTier.TIER_0_SAFE)
+        self.register_tool("create_preference", self._tool_create_preference, RiskTier.TIER_0_SAFE)
+        self.register_tool("delete_preference", self._tool_delete_preference, RiskTier.TIER_1_CONSEQUENTIAL)
 
     def _verify_email_sent(self, params: Dict[str, Any], result: Dict[str, Any]) -> VerificationResult:
         message_id = result.get("message_id")

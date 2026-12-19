@@ -278,6 +278,93 @@ class MockCalendarAdapter(ICalendarService):
             },
         }
 
+    def find_free_slots(
+        self,
+        date_str: Optional[str] = None,
+        duration_minutes: int = 30,
+        work_start_hour: int = 9,
+        work_end_hour: int = 18,
+        max_slots: int = 6,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        target_day = now + timedelta(days=1) if str(date_str or "").lower() == "tomorrow" else now
+        if date_str and len(str(date_str)) >= 10 and str(date_str)[:4].isdigit():
+            try:
+                target_day = datetime.strptime(str(date_str)[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            except Exception:
+                pass
+        day_start = target_day.replace(hour=int(work_start_hour), minute=0, second=0, microsecond=0)
+        day_end = target_day.replace(hour=int(work_end_hour), minute=0, second=0, microsecond=0)
+        events = self.list_events(
+            start_time=day_start.strftime("%Y-%m-%d %H:%M:%S"),
+            end_time=day_end.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        busy: List[tuple[datetime, datetime]] = []
+        for ev in events:
+            try:
+                s = datetime.fromisoformat(str(ev.start_time).replace("Z", "+00:00"))
+                e = datetime.fromisoformat(str(ev.end_time).replace("Z", "+00:00"))
+                if s.tzinfo is None:
+                    s = s.replace(tzinfo=timezone.utc)
+                if e.tzinfo is None:
+                    e = e.replace(tzinfo=timezone.utc)
+                if e > s:
+                    busy.append((s, e))
+            except Exception:
+                continue
+        busy.sort(key=lambda p: p[0])
+        dur = timedelta(minutes=max(15, int(duration_minutes)))
+        cursor = day_start
+        slots: List[Dict[str, str]] = []
+        for b_start, b_end in busy:
+            if b_start > cursor and (b_start - cursor) >= dur:
+                slots.append({"start_time": cursor.strftime("%Y-%m-%d %H:%M:%S"), "end_time": (cursor + dur).strftime("%Y-%m-%d %H:%M:%S")})
+                if len(slots) >= max_slots:
+                    break
+            if b_end > cursor:
+                cursor = b_end
+        while len(slots) < max_slots and (day_end - cursor) >= dur:
+            slots.append({"start_time": cursor.strftime("%Y-%m-%d %H:%M:%S"), "end_time": (cursor + dur).strftime("%Y-%m-%d %H:%M:%S")})
+            cursor += dur
+        return {"date": day_start.strftime("%Y-%m-%d"), "duration_minutes": int(duration_minutes), "free_slots": slots}
+
+    def update_event(
+        self,
+        event_id: Optional[str] = None,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        attendees: Optional[List[str]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        with self.manager.get_connection() as conn:
+            existing = self._resolve_target_event(conn, event_id, kwargs)
+            evt_id = existing["event_id"]
+            new_title = title if title is not None else existing["title"]
+            new_desc = description if description is not None else existing["description"]
+            new_start = start_time or existing["start_time"]
+            new_end = end_time or existing["end_time"]
+            new_att = json.dumps(attendees) if attendees is not None else existing["attendees_json"]
+            conn.execute(
+                """
+                UPDATE mock_calendar_events
+                SET title = ?, description = ?, start_time = ?, end_time = ?, attendees_json = ?, status = 'CONFIRMED'
+                WHERE event_id = ?;
+                """,
+                (new_title, new_desc, new_start, new_end, new_att, evt_id),
+            )
+        sync_sqlite_to_workspace_json(self.manager)
+        return {
+            "event_id": evt_id,
+            "title": new_title,
+            "description": new_desc,
+            "start_time": new_start,
+            "end_time": new_end,
+            "status": "CONFIRMED",
+        }
+
     def _row_to_model(self, row) -> CalendarEvent:
         attendees = []
         if row["attendees_json"]:

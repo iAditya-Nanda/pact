@@ -128,6 +128,28 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     PRIMARY KEY (user_id, provider)
 );
 
+-- 10. Persistent Kanban & Workspace UI Metadata (bridges fields Google Tasks lacks natively)
+CREATE TABLE IF NOT EXISTS task_ui_metadata (
+    user_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    column_status TEXT NOT NULL DEFAULT 'pending', -- pending, in_progress, completed
+    category TEXT,
+    assignee TEXT,
+    priority TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, task_id)
+);
+
+-- 11. Processed Email Intents Deduplication (ensures each email is analyzed by AI once)
+CREATE TABLE IF NOT EXISTS processed_email_intents (
+    user_id TEXT NOT NULL,
+    email_id TEXT NOT NULL,
+    action_kind TEXT NOT NULL DEFAULT 'NONE',
+    extracted_json TEXT NOT NULL DEFAULT '{}',
+    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, email_id)
+);
+
 -- Indices for performance and deterministic lookups
 CREATE INDEX IF NOT EXISTS idx_actions_idempotency ON agent_actions(idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_actions_run ON agent_actions(run_id);
@@ -342,11 +364,16 @@ def sync_workspace_data(manager: DatabaseManager = db_manager) -> None:
 
 def sync_sqlite_to_workspace_json(manager: DatabaseManager = db_manager) -> None:
     """
-    Exports live SQLite tables back to web/.data/workspace.json so that UI components
-    reflect AI modifications (new tasks, sent emails, rescheduled events) in real time.
+    Exports mock SQLite tables back to web/.data/workspace.json only when explicitly
+    opted in via PACT_SYNC_MOCK_TO_WORKSPACE_JSON=true. Disabled by default so tests
+    and local mock runs never overwrite a user's live Google Workspace cache.
     """
     import json
+    import os
     from pathlib import Path
+
+    if os.getenv("PACT_SYNC_MOCK_TO_WORKSPACE_JSON", "false").lower() not in {"1", "true", "yes"}:
+        return
 
     workspace_candidates = [
         Path(__file__).resolve().parent.parent.parent / "web" / ".data" / "workspace.json",

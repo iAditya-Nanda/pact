@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from typing import List
@@ -113,6 +114,14 @@ def execute_chat(
             user_id=effective_user_id,
             run_id=req.run_id,
             client_request_id=req.client_request_id,
+            conversation_history=req.conversation_history,
+            timezone_name=req.timezone,
+            active_app=req.active_app,
+        )
+        event_broadcaster.broadcast_threadsafe(
+            "audit_update",
+            {"run_id": result.get("run_id", ""), "status": result.get("status", "UNKNOWN")},
+            user_id=effective_user_id,
         )
         return ChatResponse(
             run_id=result.get("run_id", ""),
@@ -161,6 +170,12 @@ def approve_action(
             decision=req.decision,
             payload_hash=req.payload_hash,
             caller_user_id=caller_id,
+        )
+        orch.engine.context_builder.invalidate(caller_id)
+        event_broadcaster.broadcast_threadsafe(
+            "audit_update",
+            {"run_id": result.get("run_id", req.run_id), "status": result.get("status", "UNKNOWN")},
+            user_id=caller_id,
         )
         return ChatResponse(
             run_id=result.get("run_id", req.run_id),
@@ -214,6 +229,12 @@ def rollback_action(
     caller_id = auth_user.user_id if auth_user.is_authenticated else None
     try:
         result = orch.revert_run(req.run_id, caller_user_id=caller_id)
+        orch.engine.context_builder.invalidate(caller_id)
+        event_broadcaster.broadcast_threadsafe(
+            "audit_update",
+            {"run_id": result["run_id"], "status": result["status"]},
+            user_id=caller_id,
+        )
         return RollbackResponse(
             run_id=result["run_id"],
             status=result["status"],
@@ -303,6 +324,82 @@ def delete_preference(
     return {"preference_id": pref_id, "status": "DELETED"}
 
 
+@router.get("/approvals/pending")
+def list_pending_approvals(
+    auth_user: AuthenticatedUser = Depends(get_current_user),
+    orch: AgentOrchestrator = Depends(get_orchestrator),
+    alerts_svc: AlertsRepository = Depends(get_alerts_repo),
+    manager: DatabaseManager = Depends(get_db_manager),
+):
+    """Unified queue of everything awaiting user approval across HITL runs and proactive alerts."""
+    user_filter = auth_user.user_id if auth_user.is_authenticated else None
+    items: List[dict] = []
+
+    # 1. Active suspended LangGraph HITL runs
+    try:
+        with manager.get_connection() as conn:
+            if user_filter:
+                rows = conn.execute(
+                    "SELECT DISTINCT thread_id FROM checkpoints ORDER BY rowid DESC LIMIT 40;"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT thread_id FROM checkpoints ORDER BY rowid DESC LIMIT 40;"
+                ).fetchall()
+        for r in rows:
+            tid = str(r["thread_id"])
+            try:
+                state = orch.app.get_state({"configurable": {"thread_id": tid}})
+                if not state or not state.values:
+                    continue
+                vals = state.values
+                if user_filter and vals.get("user_id") != user_filter:
+                    continue
+                pending = None
+                for task in getattr(state, "tasks", []) or []:
+                    if hasattr(task, "interrupts") and task.interrupts:
+                        ival = task.interrupts[0].value
+                        if isinstance(ival, dict) and "request" in ival:
+                            pending = ival["request"]
+                            break
+                if pending:
+                    items.append(
+                        {
+                            "kind": "hitl_run",
+                            "id": pending.get("approval_id") or tid,
+                            "run_id": tid,
+                            "tool_name": pending.get("tool_name"),
+                            "summary": pending.get("summary") or f"Approve {pending.get('tool_name')}",
+                            "payload_hash": pending.get("payload_hash"),
+                            "payload": pending.get("payload"),
+                            "is_reversible": pending.get("is_reversible", True),
+                            "policy_warnings": pending.get("policy_warnings", []),
+                        }
+                    )
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # 2. Unresolved proactive alerts requiring user action
+    for a in alerts_svc.list_unresolved(user_id=user_filter):
+        items.append(
+            {
+                "kind": "proactive_alert",
+                "id": a.alert_id,
+                "alert_id": a.alert_id,
+                "alert_type": a.alert_type.value if hasattr(a.alert_type, "value") else str(a.alert_type),
+                "severity": a.severity.value if hasattr(a.severity, "value") else str(a.severity),
+                "title": a.title,
+                "description": a.description,
+                "detected_entities": a.detected_entities,
+                "proposed_resolution": a.proposed_resolution,
+                "proposed_action": a.proposed_action,
+            }
+        )
+    return items
+
+
 @router.get("/alerts", response_model=List[AlertResponse])
 def list_alerts(
     auth_user: AuthenticatedUser = Depends(get_current_user),
@@ -353,7 +450,11 @@ async def trigger_proactive_scan(
     for alert in detected:
         repo.create_alert(alert, user_id=effective_user_id)
         saved_alerts.append(alert)
-        await event_broadcaster.broadcast("proactive_alert", alert.model_dump(mode="json"))
+        await event_broadcaster.broadcast(
+            "proactive_alert",
+            alert.model_dump(mode="json"),
+            user_id=effective_user_id,
+        )
     return [
         AlertResponse(
             alert_id=a.alert_id,
@@ -373,17 +474,21 @@ async def trigger_proactive_scan(
 
 @router.get("/events")
 async def sse_global_events(auth_user: AuthenticatedUser = Depends(get_current_user)):
-    """Global Server-Sent Events stream for real-time proactive alerts and notifications."""
+    """User-scoped Server-Sent Events stream for real-time alerts, traces, and workspace updates."""
+    sub_user_id = auth_user.user_id if auth_user.is_authenticated else None
 
     async def event_generator():
-        q = await event_broadcaster.subscribe()
+        q = await event_broadcaster.subscribe(user_id=sub_user_id)
         try:
-            yield {"event": "connected", "data": json.dumps({"status": "connected"})}
+            yield {"event": "connected", "data": json.dumps({"status": "connected", "user_id": sub_user_id})}
             while True:
-                msg = await q.get()
-                yield msg
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                    yield msg
+                except asyncio.TimeoutError:
+                    yield {"event": "ping", "data": "{}"}
         finally:
-            await event_broadcaster.unsubscribe(q)
+            await event_broadcaster.unsubscribe(q, user_id=sub_user_id)
 
     return EventSourceResponse(event_generator())
 

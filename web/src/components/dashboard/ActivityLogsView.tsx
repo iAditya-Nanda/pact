@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
+import { usePactEvents } from "@/lib/usePactEvents";
 
 interface TraceItem {
   trace_id: string;
@@ -122,6 +123,19 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     }, 0);
     return () => clearTimeout(timer);
   }, [loadAuditOverview]);
+
+  usePactEvents({
+    getAuthHeaders,
+    onEvent: (evt) => {
+      if (evt.event === "audit_update" || evt.event === "proactive_alert") {
+        void loadAuditOverview();
+        const payload = evt.data as { run_id?: string } | null;
+        if (payload?.run_id && payload.run_id === selectedRunId) {
+          void loadRunAudit(selectedRunId);
+        }
+      }
+    },
+  });
 
   const handleRollback = async (runId: string, e?: React.MouseEvent) => {
     e?.stopPropagation();

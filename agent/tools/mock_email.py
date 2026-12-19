@@ -111,6 +111,63 @@ class MockEmailAdapter(IEmailService):
             "delivered": True,
         }
 
+    def reply_email(
+        self,
+        email_id: Optional[str] = None,
+        body: Optional[str] = None,
+        recipient: Optional[str] = None,
+        subject: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        orig = self.read_email(email_id or kwargs.get("message_id") or "") if (email_id or kwargs.get("message_id")) else None
+        rcpt = recipient or kwargs.get("to") or (orig.sender if orig else "user@example.com")
+        sbj = subject or (f"Re: {orig.subject}" if orig else "Re: Follow-up")
+        return self.send_email(recipient=rcpt, subject=sbj, body=body or "")
+
+    def modify_email_labels(
+        self,
+        email_id: Optional[str] = None,
+        add_labels: Optional[List[str]] = None,
+        remove_labels: Optional[List[str]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        eid = email_id or kwargs.get("id") or ""
+        add_set = {l.upper() for l in (add_labels or [])}
+        rem_set = {l.upper() for l in (remove_labels or [])}
+        with self.manager.get_connection() as conn:
+            if "UNREAD" in rem_set:
+                conn.execute("UPDATE mock_emails SET is_read = 1 WHERE email_id = ?", (eid,))
+            elif "UNREAD" in add_set:
+                conn.execute("UPDATE mock_emails SET is_read = 0 WHERE email_id = ?", (eid,))
+            if "TRASH" in add_set:
+                conn.execute("UPDATE mock_emails SET status = 'TRASH' WHERE email_id = ?", (eid,))
+            elif "INBOX" in add_set:
+                conn.execute("UPDATE mock_emails SET status = 'INBOX' WHERE email_id = ?", (eid,))
+        sync_sqlite_to_workspace_json(self.manager)
+        return {
+            "email_id": eid,
+            "label_ids": list(add_set),
+            "status": "UPDATED",
+        }
+
+    def trash_email(self, email_id: Optional[str] = None, **kwargs) -> Dict[str, Any]:
+        return self.modify_email_labels(email_id=email_id, add_labels=["TRASH"], remove_labels=["INBOX"])
+
+    def list_drafts(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self.manager.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM mock_emails WHERE status = 'DRAFT' ORDER BY received_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_model(r).model_dump() for r in rows]
+
+    def delete_draft(self, draft_id: str, **kwargs) -> Dict[str, Any]:
+        did = draft_id or kwargs.get("id") or ""
+        with self.manager.get_connection() as conn:
+            conn.execute("DELETE FROM mock_emails WHERE email_id = ? AND status = 'DRAFT'", (did,))
+        sync_sqlite_to_workspace_json(self.manager)
+        return {"draft_id": did, "status": "DELETED"}
+
     def _row_to_model(self, row) -> EmailMessage:
         return EmailMessage(
             email_id=row["email_id"],

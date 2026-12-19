@@ -103,10 +103,10 @@ export async function GET(request: Request) {
         console.warn("Live Google API sync attempt failed:", liveErr);
         authError = liveErr.message || "Failed to sync with Google APIs";
         tokenNeedsRefresh = true;
-        isLiveGoogleData = hasAuthorizedGoogle;
+        isLiveGoogleData = false;
       }
     } else {
-      isLiveGoogleData = hasAuthorizedGoogle;
+      isLiveGoogleData = Boolean(workspace?.isLiveGoogleData);
     }
 
     return NextResponse.json({
